@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,12 +24,47 @@ const MIME = {
   '.woff2': 'font/woff2',
 };
 
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg', '.wasm']);
+
+function securityHeaders(ext) {
+  const headers = {
+    // Enable SharedArrayBuffer for multi-threaded ONNX Runtime WASM
+    'Cross-Origin-Opener-Policy': 'same-origin',
+    'Cross-Origin-Embedder-Policy': 'credentialless',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (ext === '.html') {
+    headers['Permissions-Policy'] = 'camera=(self), microphone=()';
+  }
+  return headers;
+}
+
+function sendFile(req, res, filePath, ext) {
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=86400',
+    ...securityHeaders(ext),
+  };
+
+  const acceptEnc = String(req.headers['accept-encoding'] || '');
+  if (COMPRESSIBLE.has(ext) && acceptEnc.includes('gzip')) {
+    headers['Content-Encoding'] = 'gzip';
+    headers['Vary'] = 'Accept-Encoding';
+    res.writeHead(200, headers);
+    fs.createReadStream(filePath).pipe(zlib.createGzip({ level: 6 })).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, headers);
+  fs.createReadStream(filePath).pipe(res);
+}
+
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
   let safePath = path.normalize(decodeURIComponent(urlPath)).replace(/^(\.\.(\/|\\|$))+/, '');
   if (safePath === '/' || safePath === '\\') safePath = '/index.html';
 
-  let filePath = path.join(DIST_DIR, safePath);
+  const filePath = path.join(DIST_DIR, safePath);
   if (!filePath.startsWith(DIST_DIR)) {
     res.writeHead(403);
     res.end('Forbidden');
@@ -37,33 +73,19 @@ const server = http.createServer((req, res) => {
 
   fs.stat(filePath, (err, stat) => {
     if (!err && stat.isFile()) {
-      const ext = path.extname(filePath).toLowerCase();
-      const headers = {
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=86400',
-      };
-      if (ext === '.html') {
-        headers['Permissions-Policy'] = 'camera=(self), microphone=()';
-      }
-      res.writeHead(200, headers);
-      fs.createReadStream(filePath).pipe(res);
+      sendFile(req, res, filePath, path.extname(filePath).toLowerCase());
       return;
     }
 
     // SPA fallback for client routes
     const fallback = path.join(DIST_DIR, 'index.html');
-    fs.readFile(fallback, (fbErr, data) => {
-      if (fbErr) {
+    fs.stat(fallback, (fbErr, fbStat) => {
+      if (fbErr || !fbStat.isFile()) {
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'Cache-Control': 'no-cache',
-        'Permissions-Policy': 'camera=(self), microphone=()',
-      });
-      res.end(data);
+      sendFile(req, res, fallback, '.html');
     });
   });
 });

@@ -1,52 +1,69 @@
 import { BrowserMultiFormatReader } from '@zxing/browser';
 import { parseExpiryFromOCR } from './dateParser';
 
-// Singleton PaddleOCR services so ONNX models are downloaded & initialized only once per session.
-let paddleServicePromise = null;
-let paddleV4ServicePromise = null;
+// Manage ONNX sessions with eviction so low-RAM mobile devices never hold 3 models in memory simultaneously.
+let activeMobileKey = '';
+let activeMobilePromise = null;
 let paddleServerServicePromise = null;
 
-async function getPaddleService() {
-  if (!paddleServicePromise) {
-    paddleServicePromise = (async () => {
-      const { PaddleOcrService, V5_EN_MOBILE_MODEL } = await import('ppu-paddle-ocr/web');
-      const service = new PaddleOcrService({
-        model: V5_EN_MOBILE_MODEL,
-        detection: {
-          boxThreshold: 0.3,
-          minimumAreaThreshold: 12,
-          unclipRatio: 1.8,
-          maxSideLength: 1600,
-        },
-      });
-      await service.initialize();
-      return service;
-    })().catch((err) => {
-      paddleServicePromise = null;
-      throw err;
-    });
+async function destroyQuietly(promise) {
+  if (!promise) return;
+  try {
+    const svc = await promise;
+    await svc?.destroy?.();
+  } catch {
+    // Ignore destroy errors during eviction
   }
-  return paddleServicePromise;
+}
+
+async function getMobilePaddle(kind) {
+  if (activeMobileKey === kind && activeMobilePromise) {
+    return activeMobilePromise;
+  }
+  const prev = activeMobilePromise;
+  activeMobileKey = kind;
+  activeMobilePromise = (async () => {
+    await destroyQuietly(prev);
+    const mod = await import('ppu-paddle-ocr/web');
+    const service =
+      kind === 'v4'
+        ? new mod.PaddleOcrService({ model: mod.V4_EN_MOBILE_MODEL })
+        : new mod.PaddleOcrService({
+            model: mod.V5_EN_MOBILE_MODEL,
+            detection: {
+              boxThreshold: 0.3,
+              minimumAreaThreshold: 12,
+              unclipRatio: 1.8,
+              maxSideLength: 1600,
+            },
+          });
+    await service.initialize();
+    return service;
+  })().catch((err) => {
+    if (activeMobileKey === kind) {
+      activeMobileKey = '';
+      activeMobilePromise = null;
+    }
+    throw err;
+  });
+  return activeMobilePromise;
+}
+
+async function getPaddleService() {
+  return getMobilePaddle('v5');
 }
 
 async function getPaddleV4Service() {
-  if (!paddleV4ServicePromise) {
-    paddleV4ServicePromise = (async () => {
-      const { PaddleOcrService, V4_EN_MOBILE_MODEL } = await import('ppu-paddle-ocr/web');
-      const service = new PaddleOcrService({
-        model: V4_EN_MOBILE_MODEL,
-      });
-      await service.initialize();
-      return service;
-    })().catch((err) => {
-      paddleV4ServicePromise = null;
-      throw err;
-    });
-  }
-  return paddleV4ServicePromise;
+  return getMobilePaddle('v4');
 }
 
 async function getPaddleServerService() {
+  // Release any resident mobile session before loading the ~165 MB HD server model
+  if (activeMobilePromise) {
+    await destroyQuietly(activeMobilePromise);
+    activeMobileKey = '';
+    activeMobilePromise = null;
+  }
   if (!paddleServerServicePromise) {
     paddleServerServicePromise = (async () => {
       const { PaddleOcrService, V5_EN_SERVER_MODEL } = await import('ppu-paddle-ocr/web');
@@ -61,6 +78,12 @@ async function getPaddleServerService() {
     });
   }
   return paddleServerServicePromise;
+}
+
+async function releasePaddleServerService() {
+  const prev = paddleServerServicePromise;
+  paddleServerServicePromise = null;
+  await destroyQuietly(prev);
 }
 
 /**
@@ -400,42 +423,47 @@ export async function extractTextWithOCR(imageSrc, onProgress) {
 export async function extractTextWithServerOCR(imageSrc, onProgress) {
   onProgress?.({ progress: 18, status: 'Loading HD PP-OCRv5 Server model (first time only)...' });
   const service = await getPaddleServerService();
-  const img = await loadImageElement(imageSrc);
+  try {
+    const img = await loadImageElement(imageSrc);
 
-  let bestText = '';
-  let bestScore = -1;
-  const brandCandidates = [];
-  const angles = [270, 0, 90, 180];
+    let bestText = '';
+    let bestScore = -1;
+    const brandCandidates = [];
+    const angles = [270, 0, 90, 180];
 
-  for (let i = 0; i < angles.length; i++) {
-    const angle = angles[i];
-    onProgress?.({
-      progress: 35 + i * 15,
-      status: `HD scanning orientation (${angle}°)...`,
-    });
-    const canvas = imageToRotatedCanvas(img, angle, 1600);
-    const res = await service.recognize(canvas, { flatten: true });
-    const txt = (res?.text || '').trim();
-    if (!txt) continue;
-    if (Array.isArray(res?.results)) {
-      for (const r of res.results) {
-        brandCandidates.push({ text: r.text, confidence: r.confidence });
+    for (let i = 0; i < angles.length; i++) {
+      const angle = angles[i];
+      onProgress?.({
+        progress: 35 + i * 15,
+        status: `HD scanning orientation (${angle}°)...`,
+      });
+      const canvas = imageToRotatedCanvas(img, angle, 1600);
+      const res = await service.recognize(canvas, { flatten: true });
+      const txt = (res?.text || '').trim();
+      if (!txt) continue;
+      if (Array.isArray(res?.results)) {
+        for (const r of res.results) {
+          brandCandidates.push({ text: r.text, confidence: r.confidence });
+        }
       }
+      const scored = scoreOCR(txt);
+      if (scored.score > bestScore) {
+        bestScore = scored.score;
+        bestText = txt;
+      }
+      if (bestScore >= 155) break;
     }
-    const scored = scoreOCR(txt);
-    if (scored.score > bestScore) {
-      bestScore = scored.score;
-      bestText = txt;
-    }
-    if (bestScore >= 155) break;
-  }
 
-  const brand = pickBrandLine(brandCandidates);
-  const text =
-    brand && bestText && !bestText.toLowerCase().includes(brand.toLowerCase())
-      ? `${brand}\n${bestText}`
-      : bestText || brand;
-  return { text, engine: 'PP-OCRv5 HD Server' };
+    const brand = pickBrandLine(brandCandidates);
+    const text =
+      brand && bestText && !bestText.toLowerCase().includes(brand.toLowerCase())
+        ? `${brand}\n${bestText}`
+        : bestText || brand;
+    return { text, engine: 'PP-OCRv5 HD Server' };
+  } finally {
+    // Release the ~165 MB HD server session immediately to prevent mobile OOM crashes
+    await releasePaddleServerService();
+  }
 }
 
 /**
@@ -450,7 +478,7 @@ export function getGlmOcrEndpoint() {
 }
 
 /**
- * Hybrid Stage-2 Server Fallback: sends a failed/low-confidence image to a self-hosted
+ * Hybrid Stage-2 Server Fallback: sends a failed/low-confidence/suspicious image to a self-hosted
  * GLM-OCR (0.9B, MIT) service (e.g. server/glm_ocr_service.py on Ollama / serverless GPU).
  */
 export async function extractTextWithGLMServer(imageSrc, onProgress, endpointOverride = '') {
@@ -474,7 +502,7 @@ export async function extractTextWithGLMServer(imageSrc, onProgress, endpointOve
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: imageSrc, rotateDeg, prompt: 'Text Recognition:' }),
+        body: JSON.stringify({ image: imageSrc, rotateDeg, mode: 'text' }),
         signal: controller.signal,
       });
       if (!res.ok) continue;

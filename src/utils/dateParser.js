@@ -92,13 +92,13 @@ export function getFreshnessTier(isoDate) {
  */
 function cleanDateDigits(str) {
   return str
-    .replace(/([0-9./\-])O/gi, '$10')
-    .replace(/O([0-9./\-])/gi, '0$1')
-    .replace(/([0-9./\-])I(?=[0-9./\-]|$)/gi, '$11')
-    .replace(/([0-9./\-])l(?=[0-9./\-]|$)/g, '$11')
-    .replace(/([0-9/.\-])S(?=[0-9/.\-]|$)/g, '$15')
+    .replace(/([0-9./-])O/gi, '$10')
+    .replace(/O([0-9./-])/gi, '0$1')
+    .replace(/([0-9./-])I(?=[0-9./-]|$)/gi, '$11')
+    .replace(/([0-9./-])l(?=[0-9./-]|$)/g, '$11')
+    .replace(/([0-9./-])S(?=[0-9./-]|$)/g, '$15')
     .replace(/(^|\s)S([0-9][/.])/g, '$15$2')
-    .replace(/([0-9/.\-])B(?=[0-9/.\-]|$)/g, '$18')
+    .replace(/([0-9./-])B(?=[0-9./-]|$)/g, '$18')
     .replace(/(^|\s)B([0-9][/.])/g, '$18$2');
 }
 
@@ -106,6 +106,7 @@ function preprocessIndianOCR(rawText) {
   let text = rawText
     .replace(/[|¦]/g, '1')
     .replace(/\bexp[il1]r[yv]?\b/gi, 'EXPIRY')
+    .replace(/\bus\s*by\b/gi, 'USE BY')
     .replace(/\buse\s*8y\b/gi, 'USE BY')
     .replace(/\b8bd\b/gi, 'BBD')
     .replace(/\bpk[o0]\b/gi, 'PKD')
@@ -147,10 +148,10 @@ function preprocessIndianOCR(rawText) {
 }
 
 const EXPIRY_KW_RE =
-  /(?:^|[\s,:;•\-])(exp(?:iry)?\.?\s*(?:dt\.?|date)?|exd\.?|e\.?d\.?|ex\.?|e|use\s*(?:by|before)(?:\s*dt\.?|\s*date)?|u\.?b\.?|best\s*before(?:\s*dt\.?|\s*date)?|b\.?b\.?d\.?|b\.?b\.?(?:\s*dt\.?|\s*date)?|valid\s*up\s*to)\s*[:.#-]?\s*$/i;
+  /(?:^|[\s,:;•-])(exp(?:iry)?\.?\s*(?:dt\.?|date)?|exd\.?|e\.?d\.?|ex\.?|e|use\s*(?:by|before)(?:\s*dt\.?|\s*date)?|u\.?b\.?|best\s*before(?:\s*dt\.?|\s*date)?|b\.?b\.?d\.?|b\.?b\.?(?:\s*dt\.?|\s*date)?|valid\s*up\s*to)\s*[:.#-]?\s*$/i;
 
 const MFD_KW_RE =
-  /(?:^|[\s,:;•\-])(mfd\.?\s*(?:dt\.?|date)?|mfg\.?\s*(?:dt\.?|date)?|m\.?f\.?|pkd\.?\s*(?:dt\.?|date)?|pkg\.?\s*(?:dt\.?|date)?|p\.?k\.?|prod(?:uction)?\.?(?:\s*dt\.?|\s*date)?|packed(?:\s*on|\s*dt\.?|\s*date)?|date\s*of\s*(?:mfg|manufacture|pkg|packaging)|p|f)\s*[:.#-]?\s*$/i;
+  /(?:^|[\s,:;•-])(mfd\.?\s*(?:dt\.?|date)?|mfg\.?\s*(?:dt\.?|date)?|m\.?f\.?|pkd\.?\s*(?:dt\.?|date)?|pkg\.?\s*(?:dt\.?|date)?|p\.?k\.?|prod(?:uction)?\.?(?:\s*dt\.?|\s*date)?|packed(?:\s*on|\s*dt\.?|\s*date)?|date\s*of\s*(?:mfg|manufacture|pkg|packaging)|p|f)\s*[:.#-]?\s*$/i;
 
 function classifyLookback(lower, index) {
   const windowStr = lower.slice(Math.max(0, index - 30), index);
@@ -275,7 +276,8 @@ export function parseExpiryFromOCR(rawText = '') {
 
   // 3) DD MMM YYYY, DD-MMM-YY, fused 25DEC26
   // Skip if the leading digits are actually the year of a preceding MMM-YY (e.g. "Sep-25  Aug-28")
-  const dMonYRe = /\b(\d{1,2})([\s\-/.']*)(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s\-/.']*(\d{2,4})\b/gi;
+  // or if a 2-digit trailing number is a decimal price (e.g. "03 JAN 35.00")
+  const dMonYRe = /\b(\d{1,2})([\s\-/.']*)(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s\-/.']*(\d{2,4})\b(?!\.\d)/gi;
   for (const m of cleaned.matchAll(dMonYRe)) {
     const start = m.index ?? 0;
     const before = cleaned.slice(Math.max(0, start - 12), start);
@@ -305,7 +307,8 @@ export function parseExpiryFromOCR(rawText = '') {
   }
 
   // 5) DD MMM / fused DDMMM with no year (common on bakery/bread clips: "USE BY 26 DEC", "BB 31DEC")
-  const dMonNoYearRe = /\b(\d{1,2})[\s\-/.]*(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b(?![\s\-/.']*\d{2,4})/gi;
+  // Ignore trailing decimal prices (e.g. "03 JAN 35.00")
+  const dMonNoYearRe = /\b(\d{1,2})[\s\-/.]*(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b(?![\s\-/.']*\d{2,4}(?!\.\d))/gi;
   for (const m of cleaned.matchAll(dMonNoYearRe)) {
     const start = m.index ?? 0;
     if (overlaps(start, start + m[0].length)) continue;

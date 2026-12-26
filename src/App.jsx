@@ -72,7 +72,7 @@ export default function App() {
   }, []);
 
   const urgentCount = useMemo(
-    () => items.filter((item) => getFreshnessTier(item.expiryDate).days <= 2).length,
+    () => items.filter((item) => getFreshnessTier(item.expiryDate).days <= 1).length,
     [items]
   );
 
@@ -122,25 +122,27 @@ export default function App() {
 
   const handleAddShopItem = useCallback(
     (name, zone = 'Fridge', reason = 'Restock') => {
-      setShoppingList((prev) => {
-        if (prev.some((s) => s.name.toLowerCase() === name.toLowerCase() && !s.checked)) {
-          return prev;
-        }
-        return [
-          {
-            id: `shop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-            name,
-            zone,
-            qty: '1 pack',
-            checked: false,
-            reason,
-          },
-          ...prev,
-        ];
-      });
+      const exists = shoppingList.some(
+        (s) => s.name.toLowerCase() === name.toLowerCase() && !s.checked
+      );
+      if (exists) {
+        notify(`"${name}" is already on your shopping list`, 'warn');
+        return;
+      }
+      setShoppingList((prev) => [
+        {
+          id: `shop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          name,
+          zone,
+          qty: '1 pack',
+          checked: false,
+          reason,
+        },
+        ...prev,
+      ]);
       notify(`Added "${name}" to shopping list`, 'success');
     },
-    [notify]
+    [shoppingList, notify]
   );
 
   const handleUpdateQty = useCallback((id, delta) => {
@@ -187,53 +189,52 @@ export default function App() {
 
   const handleMoveToFreezer = useCallback(
     (id) => {
-      let msg = '';
-      setItems((prev) => {
-        const target = prev.find((i) => i.id === id);
-        if (!target) return prev;
-        const extended = addDaysToISO(target.expiryDate, 30);
-        if (target.qty > 1) {
-          msg = `Split 1 ${target.name} to Freezer (+30d)`;
-          const frozenCopy = {
-            ...target,
-            id: `inv-${Date.now()}-frz`,
-            qty: 1,
-            zone: 'Freezer',
-            expiryDate: extended,
-            storageTip: 'Frozen split pack — thaw overnight in the fridge before cooking.',
-          };
-          return [
-            frozenCopy,
-            ...prev.map((i) => (i.id === id ? { ...i, qty: i.qty - 1 } : i)),
-          ];
-        }
-        msg = `Moved ${target.name} to Freezer (+30d)`;
-        return prev.map((i) =>
-          i.id === id
-            ? {
-                ...i,
-                zone: 'Freezer',
-                expiryDate: extended,
-                storageTip: 'Frozen to pause spoilage — use within ~30 days.',
-              }
-            : i
+      const target = items.find((i) => i.id === id);
+      if (!target) return;
+      const extended = addDaysToISO(target.expiryDate, 30);
+      if (target.qty > 1) {
+        const frozenCopy = {
+          ...target,
+          id: `inv-${Date.now()}-frz`,
+          qty: 1,
+          zone: 'Freezer',
+          expiryDate: extended,
+          storageTip: 'Frozen split pack — thaw overnight in the fridge before cooking.',
+        };
+        setItems((prev) => [
+          frozenCopy,
+          ...prev.map((i) => (i.id === id ? { ...i, qty: i.qty - 1 } : i)),
+        ]);
+        notify(`Split 1 ${target.name} to Freezer (+30d)`, 'success');
+      } else {
+        setItems((prev) =>
+          prev.map((i) =>
+            i.id === id
+              ? {
+                  ...i,
+                  zone: 'Freezer',
+                  expiryDate: extended,
+                  storageTip: 'Frozen to pause spoilage — use within ~30 days.',
+                }
+              : i
+          )
         );
-      });
-      if (msg) notify(msg, 'success');
+        notify(`Moved ${target.name} to Freezer (+30d)`, 'success');
+      }
     },
-    [notify]
+    [items, notify]
   );
 
   const handleConsumeItem = useCallback(
     (id) => {
       const target = items.find((i) => i.id === id);
       if (!target) return;
-      const val = target.price || 55;
+      const val = (target.price || 55) * Math.max(1, target.qty || 1);
       setItems((prev) => prev.filter((i) => i.id !== id));
       setStats((prev) => ({
         ...prev,
         savedValue: prev.savedValue + val,
-        itemsRescued: prev.itemsRescued + 1,
+        itemsRescued: prev.itemsRescued + Math.max(1, target.qty || 1),
         weeklyHistory: prev.weeklyHistory.map((w, idx, arr) =>
           idx === arr.length - 1 ? { ...w, saved: w.saved + val } : w
         ),
@@ -250,12 +251,12 @@ export default function App() {
     (id) => {
       const target = items.find((i) => i.id === id);
       if (!target) return;
-      const val = target.price || 55;
+      const val = (target.price || 55) * Math.max(1, target.qty || 1);
       setItems((prev) => prev.filter((i) => i.id !== id));
       setStats((prev) => ({
         ...prev,
         wastedValue: prev.wastedValue + val,
-        itemsWasted: prev.itemsWasted + 1,
+        itemsWasted: prev.itemsWasted + Math.max(1, target.qty || 1),
         weeklyHistory: prev.weeklyHistory.map((w, idx, arr) =>
           idx === arr.length - 1 ? { ...w, wasted: w.wasted + val } : w
         ),
@@ -272,22 +273,19 @@ export default function App() {
     (recipe) => {
       const keysToDeduct = new Set(recipe.ingredients.map((i) => i.key));
       let rescuedCount = 0;
-
-      setItems((prev) => {
-        const next = [];
-        for (const item of prev) {
-          if (item.key && keysToDeduct.has(item.key)) {
-            keysToDeduct.delete(item.key);
-            rescuedCount++;
-            if (item.qty > 1) {
-              next.push({ ...item, qty: item.qty - 1 });
-            }
-          } else {
-            next.push(item);
+      const nextItems = [];
+      for (const item of items) {
+        if (item.key && keysToDeduct.has(item.key)) {
+          keysToDeduct.delete(item.key);
+          rescuedCount++;
+          if (item.qty > 1) {
+            nextItems.push({ ...item, qty: item.qty - 1 });
           }
+        } else {
+          nextItems.push(item);
         }
-        return next;
-      });
+      }
+      setItems(nextItems);
 
       const saved = recipe.estimatedValueSaved || 90;
       setStats((prev) => ({
@@ -300,7 +298,7 @@ export default function App() {
       }));
       notify(`Cooked ${recipe.title}! Deducted ${rescuedCount} ingredients (+₹${saved} saved).`, 'success');
     },
-    [notify]
+    [items, notify]
   );
 
   const handleAddMissingToShop = useCallback(
@@ -325,6 +323,12 @@ export default function App() {
   const handleMoveCheckedToInventory = useCallback(() => {
     const checked = shoppingList.filter((s) => s.checked);
     if (checked.length === 0) return;
+    const shelfDaysForZone = (zone) => {
+      if (zone === 'Spice Rack') return 180;
+      if (zone === 'Freezer') return 30;
+      if (zone === 'Pantry') return 21;
+      return 6;
+    };
     const restocked = checked.map((s) => ({
       id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       key: matchIngredientKey(s.name),
@@ -335,7 +339,7 @@ export default function App() {
       emoji: inferEmoji(s.name),
       qty: 1,
       unit: s.qty || '1 pack',
-      expiryDate: addDaysToISO('', s.zone === 'Freezer' ? 30 : s.zone === 'Pantry' ? 21 : 6),
+      expiryDate: addDaysToISO('', shelfDaysForZone(s.zone)),
       opened: false,
       openedDays: 3,
       price: 65,

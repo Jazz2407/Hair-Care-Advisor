@@ -334,9 +334,14 @@ export default function ScannerView({
       setRawOcrText(ocrText);
       let parsed = parseExpiryFromOCR(ocrText);
 
-      // Hybrid Stage-2: only when on-device PP-OCRv5/v4 misses or is low-confidence,
-      // escalate to the self-hosted GLM-OCR (0.9B, MIT) server if VITE_GLM_OCR_ENDPOINT is configured.
-      if ((!parsed.isoDate || parsed.confidence === 'low') && getGlmOcrEndpoint()) {
+      // Hybrid Stage-2: escalate to self-hosted GLM-OCR (0.9B, MIT) when on-device PP-OCRv5/v4
+      // misses, returns low confidence, OR yields a suspicious date (e.g. >4 yrs out, EXP <= MFD, or missing MFD despite label keyword).
+      const expDaysAway = parsed.isoDate ? Math.round((new Date(`${parsed.isoDate}T00:00:00`).getTime() - Date.now()) / 86400000) : null;
+      const isSuspicious =
+        (expDaysAway !== null && expDaysAway > 1465) ||
+        (parsed.isoDate && parsed.mfdDate && parsed.isoDate <= parsed.mfdDate) ||
+        (!parsed.mfdDate && /\b(?:mfd|mfg|pkd|pkg|prod\.?\s*date|p\s*:)/i.test(ocrText));
+      if ((!parsed.isoDate || parsed.confidence === 'low' || isSuspicious) && getGlmOcrEndpoint()) {
         try {
           const glmRes = await extractTextWithGLMServer(imageUrl, (p) => {
             setOcrProgress({
@@ -346,7 +351,7 @@ export default function ScannerView({
           });
           if (glmRes?.text) {
             const glmParsed = parseExpiryFromOCR(glmRes.text);
-            if (glmParsed.isoDate || glmParsed.confidence !== 'low') {
+            if (glmParsed.isoDate && glmParsed.confidence !== 'low') {
               ocrText = glmRes.text;
               ocrEngine = glmRes.engine;
               parsed = glmParsed;
