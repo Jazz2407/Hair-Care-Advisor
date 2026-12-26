@@ -1,0 +1,574 @@
+import { BrowserMultiFormatReader } from '@zxing/browser';
+import { parseExpiryFromOCR } from './dateParser';
+
+// Singleton PaddleOCR services so ONNX models are downloaded & initialized only once per session.
+let paddleServicePromise = null;
+let paddleV4ServicePromise = null;
+let paddleServerServicePromise = null;
+
+async function getPaddleService() {
+  if (!paddleServicePromise) {
+    paddleServicePromise = (async () => {
+      const { PaddleOcrService, V5_EN_MOBILE_MODEL } = await import('ppu-paddle-ocr/web');
+      const service = new PaddleOcrService({
+        model: V5_EN_MOBILE_MODEL,
+        detection: {
+          boxThreshold: 0.3,
+          minimumAreaThreshold: 12,
+          unclipRatio: 1.8,
+          maxSideLength: 1600,
+        },
+      });
+      await service.initialize();
+      return service;
+    })().catch((err) => {
+      paddleServicePromise = null;
+      throw err;
+    });
+  }
+  return paddleServicePromise;
+}
+
+async function getPaddleV4Service() {
+  if (!paddleV4ServicePromise) {
+    paddleV4ServicePromise = (async () => {
+      const { PaddleOcrService, V4_EN_MOBILE_MODEL } = await import('ppu-paddle-ocr/web');
+      const service = new PaddleOcrService({
+        model: V4_EN_MOBILE_MODEL,
+      });
+      await service.initialize();
+      return service;
+    })().catch((err) => {
+      paddleV4ServicePromise = null;
+      throw err;
+    });
+  }
+  return paddleV4ServicePromise;
+}
+
+async function getPaddleServerService() {
+  if (!paddleServerServicePromise) {
+    paddleServerServicePromise = (async () => {
+      const { PaddleOcrService, V5_EN_SERVER_MODEL } = await import('ppu-paddle-ocr/web');
+      const service = new PaddleOcrService({
+        model: V5_EN_SERVER_MODEL,
+      });
+      await service.initialize();
+      return service;
+    })().catch((err) => {
+      paddleServerServicePromise = null;
+      throw err;
+    });
+  }
+  return paddleServerServicePromise;
+}
+
+/**
+ * Attempt barcode detection from an image element or canvas.
+ * Uses native BarcodeDetector when available, then falls back to @zxing/browser.
+ */
+export async function detectBarcodeFromElement(imgOrCanvas) {
+  // 1) Native BarcodeDetector (Chromium, Android Chrome)
+  if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
+    try {
+      const detector = new window.BarcodeDetector({
+        formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'],
+      });
+      const results = await detector.detect(imgOrCanvas);
+      if (results && results.length > 0 && results[0].rawValue) {
+        return results[0].rawValue.trim();
+      }
+    } catch {
+      // Fall through to ZXing
+    }
+  }
+
+  // 2) Cross-browser @zxing/browser fallback
+  try {
+    const reader = new BrowserMultiFormatReader();
+    let result = null;
+    if (imgOrCanvas instanceof HTMLCanvasElement) {
+      result = await reader.decodeFromCanvas(imgOrCanvas);
+    } else {
+      result = await reader.decodeFromImageElement(imgOrCanvas);
+    }
+    if (result?.getText()) {
+      return result.getText().trim();
+    }
+  } catch {
+    // No barcode visible in frame
+  }
+  return '';
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+/**
+ * Rotate a natural color image onto a canvas (preserving natural gradients for neural OCR).
+ */
+function imageToRotatedCanvas(img, angleDeg = 0, maxDim = 1400) {
+  const natW = img.naturalWidth || img.width;
+  const natH = img.naturalHeight || img.height;
+  const scale = Math.min(1, maxDim / Math.max(natW, natH));
+  const w = Math.max(1, Math.round(natW * scale));
+  const h = Math.max(1, Math.round(natH * scale));
+  const swap = angleDeg === 90 || angleDeg === 270;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = swap ? h : w;
+  canvas.height = swap ? w : h;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((angleDeg * Math.PI) / 180);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  return canvas;
+}
+
+/**
+ * Return a rotated copy of any image data URL (used by the manual "Rotate 90° & Re-scan" button).
+ */
+export async function rotateImageDataUrl(imageSrc, angleDeg = 90) {
+  const img = await loadImageElement(imageSrc);
+  const canvas = imageToRotatedCanvas(img, angleDeg, 1600);
+  return canvas.toDataURL('image/jpeg', 0.92);
+}
+
+function scoreOCR(text) {
+  const parsed = parseExpiryFromOCR(text);
+  let score = 0;
+  if (parsed.confidence === 'high') score += 100;
+  else if (parsed.confidence === 'medium') score += 50;
+  if (parsed.mfdDate) score += 30;
+  if (parsed.rule === 'date-pair' || parsed.rule === 'explicit-expiry' || parsed.rule === 'mfd-plus-duration') {
+    score += 25;
+  }
+  // Tie-breaker: prefer frames that contain date-like digits over clock/instruction noise
+  if (score === 0 && text) {
+    const cleaned = text.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, ' ');
+    const dateHints = (cleaned.match(/\d{2}[./-]\d{2}|20[2-3]\d|\b[ep]\d{2}/gi) || []).length;
+    score += Math.min(9, dateHints * 3);
+  }
+  return { score, parsed };
+}
+
+/**
+ * Build a 3x upscaled zoom-crop canvas around the union of detected date/batch bounding boxes
+ * so tiny multi-line stamps in wide photos (like jar lids) are read at close-up resolution.
+ */
+function buildAutoZoomCrop(srcCanvas, results, maxScale = 2.0) {
+  if (!Array.isArray(results) || results.length === 0) return null;
+  const stampHintRe = /(20[2-3]\d|\d{2}[./-]\d{2}|b\.?\s*[nh]o|batch|lot|exp|mfd|pkd|mfg|prod|use\s*by|bbd|\be\d{2}|\bp\d{2})/i;
+  const targets = results.filter((r) => r?.box && stampHintRe.test(r.text || ''));
+  if (targets.length === 0) return null;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const t of targets) {
+    const { x, y, width, height } = t.box;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x + width);
+    maxY = Math.max(maxY, y + height);
+  }
+  const padX = 90;
+  const padY = 70;
+  const cx = Math.max(0, Math.floor(minX - padX));
+  const cy = Math.max(0, Math.floor(minY - padY));
+  const cw = Math.min(srcCanvas.width, Math.ceil(maxX + padX)) - cx;
+  const ch = Math.min(srcCanvas.height, Math.ceil(maxY + padY)) - cy;
+  if (cw < 40 || ch < 20) return null;
+
+  const scale = Math.min(maxScale, 1080 / Math.max(cw, ch));
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.round(cw * scale));
+  out.height = Math.max(1, Math.round(ch * scale));
+  const ctx = out.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, out.width, out.height);
+  return out;
+}
+
+/**
+ * Pick the cleanest brand/product text across angles (preferring higher confidence, non-batch text).
+ */
+function pickBrandLine(candidates) {
+  let best = '';
+  let bestRank = -1;
+  for (const c of candidates) {
+    const clean = (c.text || '').trim();
+    if (!clean || clean.length < 3) continue;
+    // Skip dates, batch prefixes (including OCR variants like B. HNO., B.Ho.), and alphanumeric batch codes (e.g. KAU6FDM)
+    if (/(b\.?\s*[a-z]{0,2}o\.?|batch|lot|20[2-3]\d|\d{2}[./-]\d{2}|(0[1-9]|1[0-2])20[2-3]\d)/i.test(clean)) continue;
+    if (/\b(insert\s*straw|tear\s*here|open\s*here|cut\s*here|pull\s*tab|shake\s*well|keep\s*refrigerated)\b/i.test(clean)) continue;
+    if (/\b(?=[a-zA-Z0-9]*\d)(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]{4,}\b/.test(clean)) continue;
+    const rank = (c.confidence || 0) * Math.min(clean.length, 28);
+    if (rank > bestRank) {
+      bestRank = rank;
+      best = clean;
+    }
+  }
+  return best;
+}
+
+async function runPaddleMultiAngle(imageSrc, onProgress) {
+  onProgress?.({ progress: 22, status: 'Loading PP-OCRv5 ONNX model (cached after first use)...' });
+  const service = await getPaddleService();
+  const img = await loadImageElement(imageSrc);
+
+  // Check natural orientation first, then sideways (270° = vertical jar lids like Eastern), then 90° and 180°
+  const angles = [0, 270, 90, 180];
+  let bestText = '';
+  let bestScore = -1;
+  const brandCandidates = [];
+
+  for (let i = 0; i < angles.length; i++) {
+    const angle = angles[i];
+    onProgress?.({
+      progress: 32 + i * 14,
+      status:
+        angle === 0
+          ? 'Scanning label with PP-OCRv5...'
+          : `Checking rotated text (${angle}°)...`,
+    });
+
+    const canvas = imageToRotatedCanvas(img, angle, 1400);
+    const res = await service.recognize(canvas, { flatten: true });
+    const txt = (res?.text || '').trim();
+    if (!txt) continue;
+
+    // Track clean brand/product text lines from any orientation
+    if (Array.isArray(res?.results)) {
+      for (const r of res.results) {
+        brandCandidates.push({ text: r.text, confidence: r.confidence });
+      }
+    }
+
+    const scored = scoreOCR(txt);
+    if (scored.score > bestScore) {
+      bestScore = scored.score;
+      bestText = txt;
+    }
+
+    // Stage-2 Auto-Zoom: try 2x first (keeps dot-matrix slashes crisp on Tetra Pak strips),
+    // then 3x (for tiny multi-line stamps on wide jar lids like Eastern) if still missing EXP or MFD.
+    if (scored.parsed.confidence !== 'high' || !scored.parsed.mfdDate) {
+      for (const zScale of [2.0, 3.0]) {
+        const zoomCanvas = buildAutoZoomCrop(canvas, res?.results, zScale);
+        if (!zoomCanvas) break;
+        onProgress?.({
+          progress: Math.min(92, 38 + i * 14),
+          status: `Zooming into date stamp (${zScale}×) for precision read...`,
+        });
+        const zRes = await service.recognize(zoomCanvas, { flatten: true });
+        const zTxt = (zRes?.text || '').trim();
+        if (zTxt) {
+          const zScored = scoreOCR(zTxt);
+          if (zScored.score > bestScore) {
+            bestScore = zScored.score;
+            bestText = zTxt;
+          }
+          if (zScored.parsed.confidence === 'high' && zScored.parsed.mfdDate) break;
+        }
+      }
+    }
+
+    if (bestScore >= 155) {
+      break;
+    }
+  }
+
+  // Stage-3 Dual-Model Recovery: PP-OCRv5 occasionally drops short stacked lines (especially MFD or stacked dates).
+  // Require score >= 155 (high-confidence EXP + MFD + strong rule) before skipping PP-OCRv4 recovery.
+  let engineLabel = 'PP-OCRv5 ONNX';
+  if (bestScore < 155) {
+    try {
+      onProgress?.({ progress: 84, status: 'Running PP-OCRv4 second-opinion pass...' });
+      const v4Service = await getPaddleV4Service();
+      for (const angle of [0, 270, 90, 180]) {
+        const canvas = imageToRotatedCanvas(img, angle, 1400);
+        const v4Res = await v4Service.recognize(canvas, { flatten: true });
+        const v4Txt = (v4Res?.text || '').trim();
+        if (!v4Txt) continue;
+        if (Array.isArray(v4Res?.results)) {
+          for (const r of v4Res.results) {
+            brandCandidates.push({ text: r.text, confidence: r.confidence });
+          }
+        }
+        const v4Scored = scoreOCR(v4Txt);
+        if (v4Scored.score > bestScore) {
+          bestScore = v4Scored.score;
+          bestText = v4Txt;
+          engineLabel = 'PP-OCRv4 Recovery';
+        }
+        if (bestScore >= 155) break;
+      }
+
+      // Stage-4 Diagonal Tilt Recovery: handles angled stamps (e.g. 18°–35° dot-matrix lids)
+      // only when orthogonal passes failed to lock a high-confidence expiry date.
+      if (bestScore < 100) {
+        onProgress?.({ progress: 92, status: 'Checking diagonal stamp angles...' });
+        for (const tilt of [-22, 22, -32, 32, -14, 14]) {
+          const canvas = imageToRotatedCanvas(img, tilt, 1400);
+          const tRes = await v4Service.recognize(canvas, { flatten: true });
+          const tTxt = (tRes?.text || '').trim();
+          if (!tTxt) continue;
+          const tScored = scoreOCR(tTxt);
+          if (tScored.score > bestScore) {
+            bestScore = tScored.score;
+            bestText = tTxt;
+            engineLabel = `PP-OCRv4 Tilt (${tilt}°)`;
+          }
+          if (bestScore >= 155) break;
+        }
+      }
+    } catch (err) {
+      console.warn('PP-OCRv4 recovery skipped:', err);
+    }
+  }
+
+  // Merge the cleanest brand/product text from another angle (e.g. "Eastern" from 0°)
+  // if it isn't already present in the winning date readout.
+  const brand = pickBrandLine(brandCandidates);
+  const text =
+    brand && bestText && !bestText.toLowerCase().includes(brand.toLowerCase())
+      ? `${brand}\n${bestText}`
+      : bestText || brand;
+  return { text, engine: engineLabel };
+}
+
+/**
+ * Fallback to Tesseract.js if PP-OCRv5 ONNX Web cannot initialize in this browser.
+ */
+async function runTesseractFallback(imageSrc, onProgress) {
+  const { createWorker } = await import('tesseract.js');
+  const worker = await createWorker('eng', 1, {
+    logger: (m) => {
+      if (onProgress && typeof m.progress === 'number') {
+        onProgress({
+          progress: Math.round(30 + m.progress * 65),
+          status: 'Reading text (Tesseract fallback)...',
+        });
+      }
+    },
+  });
+  try {
+    const { data } = await worker.recognize(imageSrc);
+    return (data?.text || '').trim();
+  } finally {
+    await worker.terminate();
+  }
+}
+
+/**
+ * Run open-source on-device OCR using PP-OCRv5 EN Mobile (ONNX Runtime Web / WebGPU)
+ * with multi-orientation color scanning and automatic Tesseract.js fallback.
+ * Returns { text, engine } where engine is 'PP-OCRv5 ONNX' or 'Tesseract Fallback'.
+ */
+export async function extractTextWithOCR(imageSrc, onProgress) {
+  if (typeof document !== 'undefined') {
+    try {
+      return await runPaddleMultiAngle(imageSrc, onProgress);
+    } catch (err) {
+      console.warn('PP-OCRv5 unavailable, falling back to Tesseract.js:', err);
+    }
+  }
+  const text = await runTesseractFallback(imageSrc, onProgress);
+  return { text, engine: 'Tesseract Fallback' };
+}
+
+/**
+ * High-accuracy Deep Scan using open-source PP-OCRv5 EN Server ONNX (~165 MB, cached once in browser, ₹0/scan).
+ * Used on-demand when the fast mobile models cannot lock a noisy dot-matrix stamp (e.g. fused Tetra Pak strips).
+ */
+export async function extractTextWithServerOCR(imageSrc, onProgress) {
+  onProgress?.({ progress: 18, status: 'Loading HD PP-OCRv5 Server model (first time only)...' });
+  const service = await getPaddleServerService();
+  const img = await loadImageElement(imageSrc);
+
+  let bestText = '';
+  let bestScore = -1;
+  const brandCandidates = [];
+  const angles = [270, 0, 90, 180];
+
+  for (let i = 0; i < angles.length; i++) {
+    const angle = angles[i];
+    onProgress?.({
+      progress: 35 + i * 15,
+      status: `HD scanning orientation (${angle}°)...`,
+    });
+    const canvas = imageToRotatedCanvas(img, angle, 1600);
+    const res = await service.recognize(canvas, { flatten: true });
+    const txt = (res?.text || '').trim();
+    if (!txt) continue;
+    if (Array.isArray(res?.results)) {
+      for (const r of res.results) {
+        brandCandidates.push({ text: r.text, confidence: r.confidence });
+      }
+    }
+    const scored = scoreOCR(txt);
+    if (scored.score > bestScore) {
+      bestScore = scored.score;
+      bestText = txt;
+    }
+    if (bestScore >= 155) break;
+  }
+
+  const brand = pickBrandLine(brandCandidates);
+  const text =
+    brand && bestText && !bestText.toLowerCase().includes(brand.toLowerCase())
+      ? `${brand}\n${bestText}`
+      : bestText || brand;
+  return { text, engine: 'PP-OCRv5 HD Server' };
+}
+
+/**
+ * Returns the configured GLM-OCR (0.9B, MIT) serverless endpoint URL if set via VITE_GLM_OCR_ENDPOINT.
+ */
+export function getGlmOcrEndpoint() {
+  try {
+    return (import.meta.env?.VITE_GLM_OCR_ENDPOINT || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Hybrid Stage-2 Server Fallback: sends a failed/low-confidence image to a self-hosted
+ * GLM-OCR (0.9B, MIT) service (e.g. server/glm_ocr_service.py on Ollama / serverless GPU).
+ */
+export async function extractTextWithGLMServer(imageSrc, onProgress, endpointOverride = '') {
+  const endpoint = (endpointOverride || getGlmOcrEndpoint()).trim();
+  if (!endpoint) return null;
+
+  const angles = [0, 270];
+  let bestText = '';
+  let bestScore = -1;
+  let engineLabel = 'GLM-OCR (0.9B Server)';
+
+  for (let i = 0; i < angles.length; i++) {
+    const rotateDeg = angles[i];
+    onProgress?.({
+      progress: 88 + i * 5,
+      status: rotateDeg === 0 ? 'Checking with GLM-OCR server...' : 'Checking rotated image with GLM-OCR...',
+    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: imageSrc, rotateDeg, prompt: 'Text Recognition:' }),
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const txt = (data?.text || '').trim();
+      if (!txt) continue;
+      engineLabel = data?.engine || engineLabel;
+      const sc = scoreOCR(txt);
+      if (sc.score > bestScore) {
+        bestScore = sc.score;
+        bestText = txt;
+      }
+      if (sc.parsed.confidence === 'high' && sc.parsed.mfdDate) break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return bestText ? { text: bestText, engine: engineLabel } : null;
+}
+
+/**
+ * Look up a barcode in local user cache first, then Open Food Facts API.
+ */
+export async function lookupProductByBarcode(barcode, localCache = {}) {
+  const code = (barcode || '').trim();
+  if (!code) return null;
+
+  if (localCache[code]) {
+    return { ...localCache[code], barcode: code, source: 'Saved Barcode Memory' };
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(code)}.json`, {
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json?.status === 1 && json.product) {
+      const p = json.product;
+      const name = p.product_name_en || p.product_name || p.generic_name || '';
+      if (!name) return null;
+      return {
+        barcode: code,
+        name: name.trim(),
+        brand: (p.brands || '').split(',')[0].trim() || 'Packaged Good',
+        category: inferCategory(p.categories || name),
+        zone: inferZone(p.categories || name),
+        emoji: inferEmoji(name),
+        price: 95,
+        source: 'Open Food Facts',
+        imageUrl: p.image_front_small_url || '',
+      };
+    }
+  } catch {
+    // Offline or timeout — return null so user can type once and save locally
+  }
+  return null;
+}
+
+export function inferCategory(text = '') {
+  const t = text.toLowerCase();
+  if (/(milk|paneer|curd|yogurt|yoghurt|cheese|butter|ghee|dairy|marmum|amul)/.test(t)) return 'Dairy';
+  if (/(bread|bun|roti|pav|biscuit|cookie|bakery|cake)/.test(t)) return 'Bakery';
+  if (/(spinach|tomato|onion|banana|apple|veg|fruit|produce|coriander)/.test(t)) return 'Produce';
+  if (/(spice|masala|powder|turmeric|chilli|cumin|salt|pepper|eastern|everest|mdh|mtr)/.test(t)) return 'Spices';
+  if (/(frozen|ice cream|peas|nugget)/.test(t)) return 'Frozen';
+  return 'Pantry';
+}
+
+export function inferZone(text = '') {
+  const cat = inferCategory(text);
+  if (cat === 'Dairy' || cat === 'Produce') return 'Fridge';
+  if (cat === 'Frozen') return 'Freezer';
+  if (cat === 'Spices') return 'Spice Rack';
+  return 'Pantry';
+}
+
+export function inferEmoji(text = '') {
+  const t = text.toLowerCase();
+  if (/milk/.test(t)) return '🥛';
+  if (/paneer|cheese|tofu/.test(t)) return '🧀';
+  if (/curd|yogurt|yoghurt|dahi|marmum/.test(t)) return '🥣';
+  if (/bread|toast|pav|bun/.test(t)) return '🍞';
+  if (/butter/.test(t)) return '🧈';
+  if (/spinach|palak|leaf|coriander|greens/.test(t)) return '🥬';
+  if (/tomato/.test(t)) return '🍅';
+  if (/banana/.test(t)) return '🍌';
+  if (/egg/.test(t)) return '🥚';
+  if (/dal|lentil|rice/.test(t)) return '🌾';
+  if (/masala|spice|powder|eastern|everest|mdh|mtr/.test(t)) return '🌶️';
+  return '📦';
+}
