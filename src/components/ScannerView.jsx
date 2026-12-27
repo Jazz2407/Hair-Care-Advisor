@@ -20,6 +20,8 @@ import {
   SwitchCamera,
   AlertCircle,
   Zap,
+  Flashlight,
+  FlashlightOff,
 } from 'lucide-react';
 import {
   DEMO_CONVEYOR_ITEMS,
@@ -37,6 +39,7 @@ import {
   parseExpiryFromOCR,
 } from '../utils/dateParser';
 import { playCheckoutBeep, speakCue } from '../utils/audio';
+import { extractPriceFromOCR, guessNameFromText } from '../utils/scannerHelpers';
 import {
   detectBarcodeFromElement,
   downscaleImageDataUrl,
@@ -100,6 +103,8 @@ export default function ScannerView({
   const [cameraFacing, setCameraFacing] = useState('environment');
   const [videoDevices, setVideoDevices] = useState([]);
   const [activeDeviceId, setActiveDeviceId] = useState('');
+  const [torchSupported, setTorchSupported] = useState(false);
+  const [torchOn, setTorchOn] = useState(false);
   const [autoCapture, setAutoCapture] = useState(false);
   const [flash, setFlash] = useState(false);
   const [counterStatus, setCounterStatus] = useState('idle'); // 'idle' | 'ready' | 'motion' | 'blur' | 'barcode' | 'ocr' | 'queued'
@@ -157,8 +162,22 @@ export default function ScannerView({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    setTorchOn(false);
+    setTorchSupported(false);
     setCameraActive(false);
   }, []);
+
+  const toggleTorch = useCallback(async () => {
+    const track = streamRef.current?.getVideoTracks?.()[0];
+    if (!track?.applyConstraints) return;
+    const next = !torchOn;
+    try {
+      await track.applyConstraints({ advanced: [{ torch: next }] });
+      setTorchOn(next);
+    } catch {
+      notify('Flashlight is not supported on this lens.', 'warn');
+    }
+  }, [torchOn, notify]);
 
   // Keep <video> element bound whenever stream is active
   useEffect(() => {
@@ -261,6 +280,13 @@ export default function ScannerView({
         }
         if (settings.deviceId) {
           setActiveDeviceId(settings.deviceId);
+        }
+        // Enable continuous autofocus and check flashlight/torch support on Android Chrome
+        const caps = activeTrack?.getCapabilities?.() || {};
+        setTorchOn(false);
+        setTorchSupported(Boolean(caps.torch));
+        if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous') && activeTrack?.applyConstraints) {
+          activeTrack.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
         }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -700,6 +726,10 @@ export default function ScannerView({
                 updateFn?.(itemId, { expiryDate: fast.parsed.isoDate, verifying: false });
                 playCheckoutBeep('date', aOn);
                 speakCue(`Expires ${formatShortDate(fast.parsed.isoDate)}`, aOn);
+                counterDepsRef.current.notify?.(
+                  `Captured ${meta?.name || 'item'} (${formatShortDate(fast.parsed.isoDate)}) — show next item!`,
+                  'success'
+                );
                 resolvedFast = true;
               }
             } catch {
@@ -1285,8 +1315,19 @@ export default function ScannerView({
                           onClick={() => setAutoCapture((v) => !v)}
                         >
                           <RefreshCw size={15} />
-                          {autoCapture ? 'Auto-Capture: ON' : 'Hands-Free Auto'}
+                          {autoCapture ? 'Zero-Tap Live: ON' : 'Zero-Tap Live'}
                         </button>
+                        {torchSupported && (
+                          <button
+                            type="button"
+                            className={`btn ${torchOn ? 'btn-warm' : 'btn-secondary'}`}
+                            onClick={toggleTorch}
+                            title={torchOn ? 'Turn flashlight off' : 'Turn flashlight on'}
+                          >
+                            {torchOn ? <FlashlightOff size={16} /> : <Flashlight size={16} />}
+                            {torchOn ? 'Light ON' : 'Light'}
+                          </button>
+                        )}
                         <button
                           className="btn btn-secondary"
                           onClick={() => {
@@ -2059,72 +2100,3 @@ export default function ScannerView({
   );
 }
 
-function extractPriceFromOCR(raw = '') {
-  if (!raw || !raw.trim()) return null;
-  // Remove unit-price expressions (e.g. "₹2.65/mL", "Rs 0.50 per g") so they never beat the actual MRP
-  const cleaned = raw
-    .replace(/(?:₹|rs\.?|inr)\s*\d+(?:\.\d{1,2})?\s*(?:\/|per)\s*(?:ml|g|gm|gms|kg|l|ltr|unit|pc|pcs|pack|tab|cap)/gi, ' ')
-    .replace(/\b\d+(?:\.\d{1,2})?\s*\/\s*(?:ml|g|gm|kg|l|ltr|unit|pc)\b/gi, ' ');
-
-  const candidates = [];
-  // Prefer explicit MRP / M.R.P. / NRP / OCR-mangled MNRPR / IARPR matches first
-  for (const m of cleaned.matchAll(/\b(?:M\.?\s*R\.?\s*P\.?|NRP|[IM]A?N?RPR)\s*[:.=₹-]?\s*(?:RS\.?|INR|₹)?\s*[:.=₹-]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
-    const val = parseInt(m[1], 10);
-    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 2 });
-  }
-  // Indian rupee suffix notation: "599/-" (very common on two-column packaging tables)
-  for (const m of cleaned.matchAll(/\b(\d{2,5})\s*\/-\b|\b(\d{2,5})\s*\/-(?!\w)/g)) {
-    const val = parseInt(m[1] || m[2], 10);
-    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 2 });
-  }
-  // Fallback to explicit ₹ / Rs. / INR amounts
-  for (const m of cleaned.matchAll(/(?:₹|\bRS\.?|\bINR)\s*[:.=]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
-    const val = parseInt(m[1], 10);
-    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 1 });
-  }
-  if (candidates.length === 0) return null;
-  // Sort by explicit MRP rank first, then largest value (avoids picking small tax/unit values)
-  candidates.sort((a, b) => b.rank - a.rank || b.val - a.val);
-  return candidates[0].val;
-}
-
-function guessNameFromText(raw = '') {
-  if (!raw || !raw.trim()) return '';
-  const metadataNoiseRe =
-    /\b(?:NET\s*(?:QTY|WT|VOL|WEIGHT)|INCL\.?\s*(?:OF\s*)?ALL\s*TAXES|UNIT\s*SALE\s*PRICE|PER\s*(?:ML|GM?|KG|UNIT)|MFD\s*BY|MANUFACTURED\s*BY|MARKETED\s*BY|CUSTOMER\s*CARE|TOLL\s*FREE|EMAIL|WWW\.|\.COM|ADDRESS|PIN\s*CODE|FSSAI|LIC\.?\s*NO|BATCH\s*NO|KEEP\s*(?:OUT|AWAY|IN\s*A\s*COOL)|FOR\s*EXTERNAL\s*USE|INGREDIENTS|DIRECTIONS)\b/i;
-
-  // Cut flattened PP-OCRv5 strings before packaging metadata (MRP, PKD, MFD, EXP, B.NO, B.HO, etc.)
-  const stripped = raw
-    .split(/\r?\n/)
-    .filter((line) => !metadataNoiseRe.test(line))
-    .map((line) =>
-      line
-        .replace(/\b(?:M\.?\s*R\.?\s*P\.?|NRP|RS\.?|INR|PKD|PKG|MFD|MFG|EXP(?:IRY)?|EXD|USE\s*(?:BY|BEFORE)|BEST\s*BEFORE|BBD|B\.?\s*[NH]O\.?|BATCH|LOT|KEEP\s*REFRIGERATED)\b.*$/i, '')
-        .replace(/\(.*$/, '')
-        .replace(/\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b/g, ' ')
-        .replace(/\b\d{1,2}[./-]?20[2-3]\d\S*/g, ' ')
-        .replace(/\b(?=[a-zA-Z0-9]*\d)(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+\b/g, ' ')
-        .replace(/\b[a-zA-Z]{1,2}\b/g, ' ')
-        .replace(/\b(?:INSERT\s*STRAW|TEAR\s*HERE|OPEN\s*HERE|CUT\s*HERE|PULL\s*TAB|SHAKE\s*WELL)\b/gi, ' ')
-        .replace(/[^a-zA-Z\s\-&]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-    )
-    .filter((l) => {
-      if (l.length < 4) return false;
-      const words = l.split(/\s+/).filter(Boolean);
-      const realWords = words.filter((w) => w.length >= 3 && /[aeiou]/i.test(w));
-      if (realWords.length === 0) return false;
-      // Reject garbled lines with very low vowel ratio (typical of skewed/blurred OCR)
-      const letters = l.replace(/[^a-zA-Z]/g, '');
-      const vowels = (letters.match(/[aeiou]/gi) || []).length;
-      if (letters.length >= 6 && vowels / letters.length < 0.22) return false;
-      return true;
-    });
-
-  if (stripped.length === 0) return '';
-  const best = stripped[0].length > 36 ? stripped[0].slice(0, 36).trim() : stripped[0];
-  return best
-    .toLowerCase()
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}

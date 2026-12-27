@@ -1,0 +1,27 @@
+{
+  "expo": {
+    "name": "FreshBeep",
+    "slug": "freshbeep-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "platforms": ["android", "ios"],
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSCameraUsageDescription": "FreshBeep uses the live camera to scan grocery barcodes, QR codes, and expiry dates hands-free."
+      }
+    },
+    "android": {
+      "permissions": ["CAMERA", "FLASHLIGHT", "VIBRATE", "POST_NOTIFICATIONS"]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow FreshBeep to use your camera for hands-free grocery scanning."
+        }
+      ]
+    ]
+  }
+}
