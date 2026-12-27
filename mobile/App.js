@@ -252,7 +252,7 @@ export default function App() {
                 </View>
                 <View style={[styles.pill, styles.pillUrgent]}>
                   <Text style={styles.pillText}>Use Soon</Text>
-                </Pressable>
+                </View>
               </View>
             )}
           />
