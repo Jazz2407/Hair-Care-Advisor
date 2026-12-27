@@ -22,6 +22,11 @@ test('Ignores back-of-bottle boilerplate lines', () => {
   assert.equal(guessNameFromText(raw), '');
 });
 
+test('Rejects cosmetic boilerplate like Tested Formulation and Paraben Free', () => {
+  assert.equal(guessNameFromText('Tested Formulation\nBest before 36 months'), '');
+  assert.equal(guessNameFromText('Paraben Free\nSulphate Free\nM.R.P. 599/-'), '');
+});
+
 test('Extracts MRP 530 from noisy MNRPR 530.00 and ignores unit price 2.65/mL', () => {
   const raw = 'BatchNo. B0051 Mig.Date 07/26 MNRPR 530.00 (incl of all taxes) ₹2.65/mL';
   assert.equal(extractPriceFromOCR(raw), 530);

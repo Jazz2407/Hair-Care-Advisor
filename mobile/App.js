@@ -4,6 +4,7 @@ import {
   Alert,
   FlatList,
   Modal,
+  NativeModules,
   Platform,
   Pressable,
   ScrollView,
@@ -33,6 +34,28 @@ const STORAGE_KEY = 'freshbeep_mobile_inventory_v1';
 const SETTINGS_KEY = 'freshbeep_mobile_ocr_settings_v1';
 const ZONES = ['Fridge', 'Freezer', 'Pantry', 'Spice Rack'];
 
+// Detect whether the native Google ML Kit Text Recognition module is compiled into this binary
+// (true in EAS APK / Dev Build; false inside stock Expo Go).
+const HAS_NATIVE_MLKIT = Boolean(NativeModules?.TextRecognition);
+
+let mlKitModule = null;
+async function getMLKit() {
+  if (!HAS_NATIVE_MLKIT) return null;
+  if (!mlKitModule) {
+    const mod = await import('@react-native-ml-kit/text-recognition');
+    mlKitModule = mod?.default || mod;
+  }
+  return mlKitModule;
+}
+
+function stripOcrServiceNotices(text = '') {
+  return String(text || '')
+    .replace(/\[Note:[^\]]*\]/gi, ' ')
+    .replace(/Get your own free OCR API key[^\n]*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
     shouldShowAlert: true,
@@ -42,13 +65,15 @@ Notifications.setNotificationHandler({
 });
 
 /**
- * Call either the user's self-hosted GLM-OCR server (server/glm_ocr_service.py)
- * or the free OCR.space Engine 2 endpoint (works inside Expo Go without native ML Kit).
+ * OCR priority:
+ *  1) Custom self-hosted GLM-OCR server (if user entered a URL in OCR tab)
+ *  2) Offline Google ML Kit Text Recognition v2 (native Android/iOS APK — ~50ms, ₹0, no HTTP 429!)
+ *  3) OCR.space Engine 2 fallback (for quick testing inside stock Expo Go)
  */
-async function recognizeTextFromBase64(base64Jpeg, settings) {
+async function recognizeTextFromPhoto(photo, settings) {
   const endpoint = (settings?.customEndpoint || '').trim();
 
-  if (endpoint) {
+  if (endpoint && photo?.base64) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
@@ -56,7 +81,7 @@ async function recognizeTextFromBase64(base64Jpeg, settings) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          image: `data:image/jpeg;base64,${base64Jpeg}`,
+          image: `data:image/jpeg;base64,${photo.base64}`,
           rotateDeg: 0,
           mode: 'text',
         }),
@@ -64,14 +89,25 @@ async function recognizeTextFromBase64(base64Jpeg, settings) {
       });
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
       const json = await res.json();
-      return String(json?.text || '').trim();
+      return { text: String(json?.text || '').trim(), engine: 'GLM-OCR Server' };
     } finally {
       clearTimeout(timer);
     }
   }
 
+  // Primary on-device engine (standalone APK / Dev Build)
+  const mlKit = await getMLKit();
+  if (mlKit?.recognize && photo?.uri) {
+    const result = await mlKit.recognize(photo.uri);
+    return {
+      text: String(result?.text || '').trim(),
+      engine: 'Google ML Kit (Offline)',
+    };
+  }
+
+  // Stock Expo Go fallback
   const form = new FormData();
-  form.append('base64Image', `data:image/jpeg;base64,${base64Jpeg}`);
+  form.append('base64Image', `data:image/jpeg;base64,${photo.base64}`);
   form.append('language', 'eng');
   form.append('OCREngine', '2');
   form.append('scale', 'true');
@@ -88,16 +124,22 @@ async function recognizeTextFromBase64(base64Jpeg, settings) {
       body: form,
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error(`OCR service HTTP ${res.status}`);
+    if (!res.ok) {
+      if (res.status === 429) {
+        throw new Error('HTTP 429 rate limit — build the ML Kit APK or add a free OCR.space key in the OCR tab');
+      }
+      throw new Error(`OCR service HTTP ${res.status}`);
+    }
     const json = await res.json();
     if (json?.IsErroredOnProcessing) {
       const msg = Array.isArray(json.ErrorMessage) ? json.ErrorMessage[0] : json.ErrorMessage;
       throw new Error(msg || 'OCR error');
     }
-    return (json?.ParsedResults || [])
+    const raw = (json?.ParsedResults || [])
       .map((r) => r?.ParsedText || '')
       .join('\n')
       .trim();
+    return { text: stripOcrServiceNotices(raw), engine: 'OCR.space Cloud' };
   } finally {
     clearTimeout(timer);
   }
@@ -254,12 +296,13 @@ export default function App() {
     }
 
     try {
+      const needBase64 = !HAS_NATIVE_MLKIT || Boolean((settings?.customEndpoint || '').trim());
       const photo = await cameraRef.current.takePictureAsync({
-        base64: true,
-        quality: 0.65,
+        base64: needBase64,
+        quality: HAS_NATIVE_MLKIT ? 0.78 : 0.65,
         shutterSound: false,
       });
-      if (!photo?.base64) {
+      if (!photo?.uri && !photo?.base64) {
         if (manual) {
           setBanner('Could not capture frame — hold steady and try again.');
           setBannerTone('warn');
@@ -267,14 +310,16 @@ export default function App() {
         return;
       }
 
-      // Skip calling OCR if the camera is staring at the exact same static frame
-      const digest = computeBase64Digest(photo.base64);
-      if (!manual && digest && digest === lastDigestRef.current) {
-        return;
+      // Skip calling cloud OCR if the camera is staring at the exact same static frame
+      if (needBase64 && photo?.base64) {
+        const digest = computeBase64Digest(photo.base64);
+        if (!manual && digest && digest === lastDigestRef.current) {
+          return;
+        }
+        lastDigestRef.current = digest;
       }
-      lastDigestRef.current = digest;
 
-      const ocrText = await recognizeTextFromBase64(photo.base64, settings);
+      const { text: ocrText, engine } = await recognizeTextFromPhoto(photo, settings);
       setLastRawText(ocrText);
 
       if (!ocrText) {
@@ -303,15 +348,36 @@ export default function App() {
         return;
       }
 
+      // Persistent duplicate guard against saved items (prevents saving the same Hair Serum 3 times!)
+      const isDuplicate = items.some((existing) => {
+        if (result.item.mfdDate && result.item.expiryDate) {
+          return (
+            existing.mfdDate === result.item.mfdDate &&
+            existing.expiryDate === result.item.expiryDate &&
+            existing.name.toLowerCase() === result.item.name.toLowerCase()
+          );
+        }
+        return false;
+      });
+      if (isDuplicate) {
+        setPausedAfterSave(true);
+        setBanner(`Already saved: ${result.item.name} — tap "Scan Next"`);
+        setBannerTone('ok');
+        return;
+      }
+
+      // Attach engine label for transparency in Product Detail modal
+      const enriched = { ...result.item, engine };
+
       // Save once and STOP auto-scanning until user taps "Scan Next" (no endless loop!)
-      setItems((prev) => [result.item, ...prev]);
+      setItems((prev) => [enriched, ...prev]);
       setPausedAfterSave(true);
       setBanner(`${result.banner} — tap "Scan Next"`);
       setBannerTone('ok');
 
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
       Speech.speak(result.speechCue, { language: 'en-IN', rate: 1.0 });
-      scheduleExpiryReminder(result.item, result.reminderAt);
+      scheduleExpiryReminder(enriched, result.reminderAt);
     } catch (err) {
       const msg = err?.message || 'OCR request failed';
       setBanner(`Scan error: ${msg}`);
@@ -390,7 +456,11 @@ export default function App() {
 
       <View style={[styles.header, { paddingTop: headerTopPad }]}>
         <Text style={styles.brand}>FreshBeep</Text>
-        <Text style={styles.subtitle}>Live MFD &amp; Expiry Date Scanner</Text>
+        <Text style={styles.subtitle}>
+          {HAS_NATIVE_MLKIT
+            ? 'Offline Google ML Kit • MFD & Expiry Scanner'
+            : 'MFD & Expiry Scanner (Expo Go Cloud Fallback)'}
+        </Text>
       </View>
 
       {tab === 'scan' && (
