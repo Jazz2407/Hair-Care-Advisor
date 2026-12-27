@@ -98,6 +98,8 @@ export default function ScannerView({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState(null); // { title, detail, code, inIframe, isDenied }
   const [cameraFacing, setCameraFacing] = useState('environment');
+  const [videoDevices, setVideoDevices] = useState([]);
+  const [activeDeviceId, setActiveDeviceId] = useState('');
   const [autoCapture, setAutoCapture] = useState(false);
   const [flash, setFlash] = useState(false);
   const [counterStatus, setCounterStatus] = useState('idle'); // 'idle' | 'ready' | 'motion' | 'blur' | 'barcode' | 'ocr' | 'queued'
@@ -169,7 +171,7 @@ export default function ScannerView({
   }, [cameraActive]);
 
   const startCamera = useCallback(
-    async (facing = cameraFacing) => {
+    async (facing = cameraFacing, deviceIdOverride = '') => {
       setCameraError(null);
       const inIframe = (() => {
         try {
@@ -202,7 +204,7 @@ export default function ScannerView({
       }
 
       // Release any existing tracks and clear video surface before opening a different lens
-      // (Android Chrome Camera2 HAL often needs ~150ms after stop() to release the previous sensor).
+      // (Android Chrome Camera2 HAL often needs ~180ms after stop() to release the previous sensor).
       const hadActiveStream = Boolean(streamRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
@@ -215,44 +217,18 @@ export default function ScannerView({
         await new Promise((resolve) => setTimeout(resolve, 180));
       }
 
-      // Build ordered constraint list: exact facingMode -> matched deviceId (Android multi-lens) -> ideal -> any video
-      const constraintAttempts = [
+      // Build ordered constraint list without awaiting enumerateDevices before the first getUserMedia call
+      // (preserves mobile user gesture activation).
+      const constraintAttempts = [];
+      if (deviceIdOverride) {
+        constraintAttempts.push(
+          { video: { deviceId: { exact: deviceIdOverride }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+          { video: { deviceId: { exact: deviceIdOverride } }, audio: false }
+        );
+      }
+      constraintAttempts.push(
         { video: { facingMode: { exact: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
         { video: { facingMode: { exact: facing } }, audio: false },
-      ];
-
-      // Add explicit deviceId candidate when browser exposes camera labels
-      try {
-        if (navigator.mediaDevices.enumerateDevices) {
-          const devices = await navigator.mediaDevices.enumerateDevices();
-          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
-          const matchRe = facing === 'environment' ? /back|rear|environment/i : /front|user|selfie/i;
-          const matching = videoInputs.filter((d) => matchRe.test(d.label || ''));
-          // Prefer main rear lens over macro/depth/ultra-wide when multiple rear cameras exist
-          const preferred =
-            matching.find((d) => !/ultra|wide|macro|depth|tele/i.test(d.label || '')) ||
-            matching[0];
-          if (preferred?.deviceId) {
-            constraintAttempts.push({
-              video: { deviceId: { exact: preferred.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
-              audio: false,
-            });
-          } else if (facing === 'environment' && videoInputs.length >= 2) {
-            // Heuristic: on many mobile browsers without labels, index 0 is front and last/index 1 is rear
-            const guessRear = videoInputs[videoInputs.length - 1];
-            if (guessRear?.deviceId) {
-              constraintAttempts.push({
-                video: { deviceId: { exact: guessRear.deviceId } },
-                audio: false,
-              });
-            }
-          }
-        }
-      } catch {
-        // Ignore enumerateDevices errors and rely on facingMode fallbacks
-      }
-
-      constraintAttempts.push(
         { video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
         { video: { facingMode: facing }, audio: false },
         { video: true, audio: false }
@@ -276,17 +252,32 @@ export default function ScannerView({
       if (stream) {
         streamRef.current = stream;
         const activeTrack = stream.getVideoTracks?.()[0];
-        const actualFacing = activeTrack?.getSettings?.()?.facingMode;
+        const settings = activeTrack?.getSettings?.() || {};
+        const actualFacing = settings.facingMode;
         if (actualFacing === 'environment' || actualFacing === 'user') {
           setCameraFacing(actualFacing);
         } else {
           setCameraFacing(facing);
+        }
+        if (settings.deviceId) {
+          setActiveDeviceId(settings.deviceId);
         }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
         setCameraActive(true);
+
+        // Now that permission is granted, enumerate all real lenses with labels for direct switching
+        try {
+          if (navigator.mediaDevices.enumerateDevices) {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+            setVideoDevices(videoInputs);
+          }
+        } catch {
+          // Ignore enumerateDevices errors
+        }
         return;
       }
 
@@ -1240,7 +1231,7 @@ export default function ScannerView({
                           }
                           onClick={() => {
                             setCameraFacing('environment');
-                            if (cameraActive) startCamera('environment');
+                            startCamera('environment');
                           }}
                         >
                           Back Camera
@@ -1255,7 +1246,7 @@ export default function ScannerView({
                           }
                           onClick={() => {
                             setCameraFacing('user');
-                            if (cameraActive) startCamera('user');
+                            startCamera('user');
                           }}
                         >
                           Front Camera
@@ -1328,6 +1319,45 @@ export default function ScannerView({
                     Native Camera Shot
                   </button>
                 </div>
+
+                {cameraActive && videoDevices.length >= 2 && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      marginTop: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <label
+                      htmlFor="camera-lens-select"
+                      style={{ fontSize: '0.76rem', fontWeight: 600, color: 'var(--ink-secondary)' }}
+                    >
+                      Lens:
+                    </label>
+                    <select
+                      id="camera-lens-select"
+                      className="select"
+                      style={{ width: 'auto', minWidth: 180, minHeight: 34, padding: '4px 10px', fontSize: '0.78rem' }}
+                      value={activeDeviceId}
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        const picked = videoDevices.find((d) => d.deviceId === id);
+                        const guessedFacing = /front|user|selfie/i.test(picked?.label || '') ? 'user' : 'environment';
+                        setActiveDeviceId(id);
+                        setCameraFacing(guessedFacing);
+                        startCamera(guessedFacing, id);
+                      }}
+                    >
+                      {videoDevices.map((d, idx) => (
+                        <option key={d.deviceId || idx} value={d.deviceId}>
+                          {d.label || `Camera ${idx + 1}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             )}
 
