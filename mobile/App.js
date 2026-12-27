@@ -385,7 +385,7 @@ export default function App() {
   const headerTopPad = Platform.OS === 'android' ? (RNStatusBar.currentHeight || 28) + 8 : 12;
 
   return (
-    <SafeAreaView style={styles.root}>
+    <View style={styles.root}>
       <StatusBar style="dark" />
 
       <View style={[styles.header, { paddingTop: headerTopPad }]}>
@@ -719,7 +719,7 @@ export default function App() {
           </Pressable>
         ))}
       </View>
-    </SafeAreaView>
+    </View>
   );
 }
 
