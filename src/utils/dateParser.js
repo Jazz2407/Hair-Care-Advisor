@@ -201,13 +201,13 @@ export function parseExpiryFromOCR(rawText = '') {
   const relMatch =
     lower.match(
       new RegExp(
-        `(?:best\\s*(?:[a-z]\\s+)?before|best\\s*used\\s*(?:within|before|up\\s*to|upto)?|can\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|to\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|consume\\s*(?:within|before)|use\\s*(?:within|in|before|for|up\\s*to|upto)|valid(?:ity)?\\s*(?:for|up\\s*to|upto|is)?|good\\s*(?:for|up\\s*to|upto)|expires?\\s*(?:in|within|after)|expiry\\s*:?|shelf\\s*life|bbd|bb)[^0-9a-z]{0,18}${numToken}\\s*${unitToken}`,
+        `(?:best\\s*(?:[a-z]\\s+)?before|best\\s*used\\s*(?:within|before|up\\s*to|upto)?|can\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|to\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|consume\\s*(?:within|before)|use\\s*(?:by|within|in|before|for|up\\s*to|upto)|valid(?:ity)?\\s*(?:for|up\\s*to|upto|is)?|good\\s*(?:for|up\\s*to|upto)|expires?\\s*(?:in|within|after)|expiry\\s*:?|shelf\\s*life|bbd|bb)[^0-9a-z]{0,18}${numToken}\\s*${unitToken}`,
         'i'
       )
     ) ||
     lower.match(
       new RegExp(
-        `${numToken}\\s*${unitToken}[^0-9a-z]{0,12}(?:from|on|of|after)\\s+(?:the\\s+)?(?:date\\s+of\\s+)?(?:mfd|mfg|manufactur\\w*|pkd|pkg|packag\\w*|prod\\w*)`,
+        `${numToken}\\s*${unitToken}[^0-9a-z]{0,12}(?:from|trom|on|of|after)\\s+(?:the\\s+)?(?:date\\s+of\\s+)?(?:mfd|mfg|manufactur\\w*|pkd|pkg|packag\\w*|prod\\w*)`,
         'i'
       )
     );

@@ -135,6 +135,18 @@ const CASES = [
     expectedMfd: '2026-03-31',
     expectedExp: '2027-03-31',
   },
+  {
+    name: 'Real Turquoise Hair Serum (fused Use by36 months + MFD 07/26)',
+    input: 'Use by36 months trom the date of manufacture. RatchNo. B0051 Mig.Date 07/26 MNRPR 530.00',
+    expectedMfd: '2026-07-31',
+    expectedExp: '2029-07-31',
+  },
+  {
+    name: 'Real Brown Bottle (Best before 36 months + JUL-2026)',
+    input: 'Best before 36 months from mfg. date. Net Content: 150 ml Batch No.: Mig. Date: B:30 14FC-8 MR.P. ():b JUL-2026 599/-',
+    expectedMfd: '2026-07-31',
+    expectedExp: '2029-07-31',
+  },
 ];
 
 for (const tc of CASES) {

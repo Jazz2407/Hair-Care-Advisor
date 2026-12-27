@@ -1968,9 +1968,14 @@ function extractPriceFromOCR(raw = '') {
     .replace(/\b\d+(?:\.\d{1,2})?\s*\/\s*(?:ml|g|gm|kg|l|ltr|unit|pc)\b/gi, ' ');
 
   const candidates = [];
-  // Prefer explicit MRP / M.R.P. / NRP matches first
-  for (const m of cleaned.matchAll(/\b(?:M\.?\s*R\.?\s*P\.?|NRP)\s*[:.=₹-]?\s*(?:RS\.?|INR|₹)?\s*[:.=₹-]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
+  // Prefer explicit MRP / M.R.P. / NRP / OCR-mangled MNRPR / IARPR matches first
+  for (const m of cleaned.matchAll(/\b(?:M\.?\s*R\.?\s*P\.?|NRP|[IM]A?N?RPR)\s*[:.=₹-]?\s*(?:RS\.?|INR|₹)?\s*[:.=₹-]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
     const val = parseInt(m[1], 10);
+    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 2 });
+  }
+  // Indian rupee suffix notation: "599/-" (very common on two-column packaging tables)
+  for (const m of cleaned.matchAll(/\b(\d{2,5})\s*\/-\b|\b(\d{2,5})\s*\/-(?!\w)/g)) {
+    const val = parseInt(m[1] || m[2], 10);
     if (val >= 5 && val <= 15000) candidates.push({ val, rank: 2 });
   }
   // Fallback to explicit ₹ / Rs. / INR amounts
