@@ -358,12 +358,17 @@ export default function ScannerView({
           if (productMeta?.name) {
             speakCue(productMeta.name, audioEnabled);
           }
+          setOcrProgress({ progress: 30, status: `Barcode matched — reading date stamp...` });
+        } else {
+          setOcrProgress({ progress: 28, status: 'No barcode detected — reading label text...' });
         }
       } catch {
-        // Continue to OCR even if barcode check fails
+        setOcrProgress({ progress: 28, status: 'Reading label text...' });
       }
+      // Yield a paint tick so mobile browsers render the barcode result before WASM OCR runs
+      await new Promise((resolve) => setTimeout(resolve, 25));
 
-      // Fast-first OCR step (PP-OCRv5 at 960px, 7s time budget, stops as soon as EXP locks)
+      // Fast-first OCR step (PP-OCRv5 at 768px, 6s time budget, stops as soon as EXP locks)
       let ocrText = '';
       let ocrEngine = '';
       try {
@@ -371,11 +376,11 @@ export default function ScannerView({
           workUrl,
           (p) => {
             setOcrProgress({
-              progress: Math.max(25, Math.min(98, p.progress)),
+              progress: Math.max(28, Math.min(98, p.progress)),
               status: p.status,
             });
           },
-          { fastMode: true, timeBudgetMs: 7000 }
+          { fastMode: true, timeBudgetMs: 6000 }
         );
         ocrText = typeof res === 'string' ? res : res?.text || '';
         const elapsedSec = (
@@ -431,8 +436,8 @@ export default function ScannerView({
       const fallbackName =
         productMeta?.name ||
         guessNameFromText(ocrText) ||
-        'Scanned Grocery Item';
-      const extractedPrice = productMeta?.price || extractPriceFromOCR(ocrText) || 65;
+        '';
+      const extractedPrice = productMeta?.price ?? extractPriceFromOCR(ocrText) ?? '';
 
       setDraft({
         ...EMPTY_DRAFT,
@@ -452,7 +457,7 @@ export default function ScannerView({
         confidence: parsed.confidence,
         matchedSnippet: parsed.matchedSnippet,
         mfdDate: parsed.mfdDate || '',
-        lookupSource: productMeta?.source || (detectedCode ? 'New barcode (save once to remember)' : ocrEngine || 'Photo OCR scan'),
+        lookupSource: productMeta?.source || (detectedCode ? 'New barcode (save once to remember)' : `No barcode detected • ${ocrEngine || 'Photo OCR scan'}`),
       });
 
       setOcrProgress({ progress: 100, status: 'Scan complete' });
@@ -1956,20 +1961,41 @@ export default function ScannerView({
 }
 
 function extractPriceFromOCR(raw = '') {
-  const m = raw.match(/\b(?:MRP|RS\.?|INR)\s*[:.]?\s*₹?\s*(\d{1,4})(?:\.\d{1,2})?/i) || raw.match(/₹\s*(\d{1,4})(?:\.\d{1,2})?/);
-  if (!m) return null;
-  const val = parseInt(m[1], 10);
-  return val >= 5 && val <= 5000 ? val : null;
+  if (!raw || !raw.trim()) return null;
+  // Remove unit-price expressions (e.g. "₹2.65/mL", "Rs 0.50 per g") so they never beat the actual MRP
+  const cleaned = raw
+    .replace(/(?:₹|rs\.?|inr)\s*\d+(?:\.\d{1,2})?\s*(?:\/|per)\s*(?:ml|g|gm|gms|kg|l|ltr|unit|pc|pcs|pack|tab|cap)/gi, ' ')
+    .replace(/\b\d+(?:\.\d{1,2})?\s*\/\s*(?:ml|g|gm|kg|l|ltr|unit|pc)\b/gi, ' ');
+
+  const candidates = [];
+  // Prefer explicit MRP / M.R.P. / NRP matches first
+  for (const m of cleaned.matchAll(/\b(?:M\.?\s*R\.?\s*P\.?|NRP)\s*[:.=₹-]?\s*(?:RS\.?|INR|₹)?\s*[:.=₹-]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
+    const val = parseInt(m[1], 10);
+    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 2 });
+  }
+  // Fallback to explicit ₹ / Rs. / INR amounts
+  for (const m of cleaned.matchAll(/(?:₹|\bRS\.?|\bINR)\s*[:.=]?\s*(\d{1,5})(?:[.,]\d{1,2})?/gi)) {
+    const val = parseInt(m[1], 10);
+    if (val >= 5 && val <= 15000) candidates.push({ val, rank: 1 });
+  }
+  if (candidates.length === 0) return null;
+  // Sort by explicit MRP rank first, then largest value (avoids picking small tax/unit values)
+  candidates.sort((a, b) => b.rank - a.rank || b.val - a.val);
+  return candidates[0].val;
 }
 
 function guessNameFromText(raw = '') {
   if (!raw || !raw.trim()) return '';
+  const metadataNoiseRe =
+    /\b(?:NET\s*(?:QTY|WT|VOL|WEIGHT)|INCL\.?\s*(?:OF\s*)?ALL\s*TAXES|UNIT\s*SALE\s*PRICE|PER\s*(?:ML|GM?|KG|UNIT)|MFD\s*BY|MANUFACTURED\s*BY|MARKETED\s*BY|CUSTOMER\s*CARE|TOLL\s*FREE|EMAIL|WWW\.|\.COM|ADDRESS|PIN\s*CODE|FSSAI|LIC\.?\s*NO|BATCH\s*NO|KEEP\s*(?:OUT|AWAY|IN\s*A\s*COOL)|FOR\s*EXTERNAL\s*USE|INGREDIENTS|DIRECTIONS)\b/i;
+
   // Cut flattened PP-OCRv5 strings before packaging metadata (MRP, PKD, MFD, EXP, B.NO, B.HO, etc.)
   const stripped = raw
     .split(/\r?\n/)
+    .filter((line) => !metadataNoiseRe.test(line))
     .map((line) =>
       line
-        .replace(/\b(?:MRP|RS\.?|INR|PKD|PKG|MFD|MFG|EXP(?:IRY)?|EXD|USE\s*(?:BY|BEFORE)|BEST\s*BEFORE|BBD|B\.?\s*[NH]O\.?|BATCH|LOT|KEEP\s*REFRIGERATED)\b.*$/i, '')
+        .replace(/\b(?:M\.?\s*R\.?\s*P\.?|NRP|RS\.?|INR|PKD|PKG|MFD|MFG|EXP(?:IRY)?|EXD|USE\s*(?:BY|BEFORE)|BEST\s*BEFORE|BBD|B\.?\s*[NH]O\.?|BATCH|LOT|KEEP\s*REFRIGERATED)\b.*$/i, '')
         .replace(/\(.*$/, '')
         .replace(/\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b/g, ' ')
         .replace(/\b\d{1,2}[./-]?20[2-3]\d\S*/g, ' ')
@@ -1980,7 +2006,17 @@ function guessNameFromText(raw = '') {
         .replace(/\s+/g, ' ')
         .trim()
     )
-    .filter((l) => l.length >= 4 && /[a-zA-Z]{3,}/.test(l));
+    .filter((l) => {
+      if (l.length < 4) return false;
+      const words = l.split(/\s+/).filter(Boolean);
+      const realWords = words.filter((w) => w.length >= 3 && /[aeiou]/i.test(w));
+      if (realWords.length === 0) return false;
+      // Reject garbled lines with very low vowel ratio (typical of skewed/blurred OCR)
+      const letters = l.replace(/[^a-zA-Z]/g, '');
+      const vowels = (letters.match(/[aeiou]/gi) || []).length;
+      if (letters.length >= 6 && vowels / letters.length < 0.22) return false;
+      return true;
+    });
 
   if (stripped.length === 0) return '';
   const best = stripped[0].length > 36 ? stripped[0].slice(0, 36).trim() : stripped[0];

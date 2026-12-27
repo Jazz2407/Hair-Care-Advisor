@@ -34,7 +34,7 @@ async function getMobilePaddle(kind) {
               boxThreshold: 0.3,
               minimumAreaThreshold: 12,
               unclipRatio: 1.8,
-              maxSideLength: 1600,
+              maxSideLength: 768,
             },
           });
     await service.initialize();
@@ -266,18 +266,21 @@ function pickBrandLine(candidates) {
 }
 
 async function runPaddleMultiAngle(imageSrc, onProgress, options = {}) {
-  const { fastMode = true, timeBudgetMs = fastMode ? 7000 : 30000 } = options;
+  const { fastMode = true, timeBudgetMs = fastMode ? 6000 : 25000 } = options;
   const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const timeExceeded = () =>
     (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt >= timeBudgetMs;
+  const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 25));
 
-  onProgress?.({ progress: 22, status: 'Reading label with PP-OCRv5...' });
+  onProgress?.({ progress: 24, status: 'Loading OCR engine...' });
+  await yieldFrame();
   const service = await getPaddleService();
   const img = await loadImageElement(imageSrc);
 
-  // Fast mode: check 0° first (960px), then sideways (270°, 90°). Stop immediately once a high-confidence date is locked.
-  const angles = fastMode ? [0, 270, 90] : [0, 270, 90, 180];
-  const maxDim = fastMode ? 960 : 1400;
+  // Fast mode: check 0° then 270° at 768px (cuts mobile WASM pixels ~36% vs 960px).
+  // Stop immediately once a high-confidence date is locked or time budget is hit.
+  const angles = fastMode ? [0, 270] : [0, 270, 90, 180];
+  const maxDim = fastMode ? 768 : 1280;
   const earlyExitScore = fastMode ? 100 : 155;
   let bestText = '';
   let bestScore = -1;
@@ -287,12 +290,14 @@ async function runPaddleMultiAngle(imageSrc, onProgress, options = {}) {
     if (i > 0 && timeExceeded()) break;
     const angle = angles[i];
     onProgress?.({
-      progress: 32 + i * 18,
+      progress: 34 + i * 24,
       status:
         angle === 0
-          ? 'Scanning label with PP-OCRv5...'
-          : `Checking rotated text (${angle}°)...`,
+          ? `Pass 1/${angles.length}: Reading label (0°)...`
+          : `Pass ${i + 1}/${angles.length}: Checking rotated text (${angle}°)...`,
     });
+    // Let mobile browser paint the updated progress text before blocking WASM inference
+    await yieldFrame();
 
     const canvas = imageToRotatedCanvas(img, angle, maxDim);
     const res = await service.recognize(canvas, { flatten: true });
