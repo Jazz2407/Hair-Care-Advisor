@@ -1,13 +1,14 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
-  ScanBarcode,
+  Home,
   Refrigerator,
-  ChefHat,
-  Bell,
-  BarChart3,
+  ShoppingCart,
+  Utensils,
   Volume2,
   VolumeX,
   Plus,
+  Users,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   INITIAL_BARCODE_CACHE,
@@ -16,20 +17,28 @@ import {
   INITIAL_STATS,
   matchIngredientKey,
 } from './data/seedData';
-import { addDaysToISO, getDaysRemaining, getFreshnessTier } from './utils/dateParser';
+import { addDaysToISO, getDaysRemaining } from './utils/dateParser';
 import { inferCategory, inferEmoji } from './utils/vision';
+import {
+  formatMoney,
+  getItemStatus,
+  suggestMealsFromInventory,
+} from './utils/freshmateHelpers';
+import HomeView from './components/HomeView';
 import ScannerView from './components/ScannerView';
 import InventoryView from './components/InventoryView';
-import RecipesView from './components/RecipesView';
-import AlertsView from './components/AlertsView';
-import InsightsView from './components/InsightsView';
+import ShopView from './components/ShopView';
+import PlanView from './components/PlanView';
+import HouseholdPanel from './components/HouseholdPanel';
+import AddGroceriesModal from './components/AddGroceriesModal';
 
 const STORAGE_KEY = 'freshbeep_state_v1';
+const FRESHMATE_KEY = 'freshmate_web_state_v1';
 
-function loadState() {
+function loadJSON(key) {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(key);
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -37,20 +46,51 @@ function loadState() {
 }
 
 export default function App() {
-  const initial = useMemo(() => loadState(), []);
+  const initial = useMemo(() => loadJSON(STORAGE_KEY), []);
+  const initialFM = useMemo(() => loadJSON(FRESHMATE_KEY), []);
 
-  const [activeTab, setActiveTab] = useState('scanner');
+  const [activeTab, setActiveTab] = useState('home'); // 'home' | 'kitchen' | 'shop' | 'plan' | 'scanner'
+  const [onboarded, setOnboarded] = useState(initialFM?.onboarded ?? false);
   const [audioEnabled, setAudioEnabled] = useState(initial?.audioEnabled ?? true);
-
-  useEffect(() => {
-    window.scrollTo({ top: 0, behavior: 'instant' });
-  }, [activeTab]);
   const [items, setItems] = useState(initial?.items ?? INITIAL_INVENTORY);
   const [shoppingList, setShoppingList] = useState(initial?.shoppingList ?? INITIAL_SHOPPING_LIST);
   const [stats, setStats] = useState(initial?.stats ?? INITIAL_STATS);
   const [barcodeCache, setBarcodeCache] = useState(initial?.barcodeCache ?? INITIAL_BARCODE_CACHE);
   const [recentTape, setRecentTape] = useState([]);
   const [toasts, setToasts] = useState([]);
+
+  // FreshMate state
+  const [household, setHousehold] = useState(
+    initialFM?.household ?? {
+      name: 'My home',
+      mode: 'personal',
+      members: ['You'],
+      inviteCode: 'FM-304',
+      cookDuty: '',
+    }
+  );
+  const [currency, setCurrency] = useState(initialFM?.currency ?? 'INR');
+  const [plannedMeals, setPlannedMeals] = useState(initialFM?.plannedMeals ?? []);
+  const [wasteLog, setWasteLog] = useState(initialFM?.wasteLog ?? []);
+  const [expenses, setExpenses] = useState(initialFM?.expenses ?? []);
+  const [surplusOffers, setSurplusOffers] = useState(
+    initialFM?.surplusOffers ?? [
+      {
+        id: 'offer-demo-1',
+        name: 'Unopened pasta',
+        expiryDate: '2027-02-15',
+        note: 'Free · Local community preview',
+      },
+    ]
+  );
+
+  // Modals
+  const [addOpen, setAddOpen] = useState(false);
+  const [householdOpen, setHouseholdOpen] = useState(false);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [activeTab]);
 
   useEffect(() => {
     try {
@@ -59,9 +99,28 @@ export default function App() {
         JSON.stringify({ audioEnabled, items, shoppingList, stats, barcodeCache })
       );
     } catch {
-      // Ignore storage quota errors
+      // Ignore quota errors
     }
   }, [audioEnabled, items, shoppingList, stats, barcodeCache]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        FRESHMATE_KEY,
+        JSON.stringify({
+          onboarded,
+          household,
+          currency,
+          plannedMeals,
+          wasteLog,
+          expenses,
+          surplusOffers,
+        })
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [onboarded, household, currency, plannedMeals, wasteLog, expenses, surplusOffers]);
 
   const notify = useCallback((message, tone = 'default', action = null) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -72,7 +131,11 @@ export default function App() {
   }, []);
 
   const urgentCount = useMemo(
-    () => items.filter((item) => getFreshnessTier(item.expiryDate).days <= 1).length,
+    () =>
+      items.filter((item) => {
+        const k = getItemStatus(item).key;
+        return k === 'expired' || k === 'soon';
+      }).length,
     [items]
   );
 
@@ -81,10 +144,21 @@ export default function App() {
     [shoppingList]
   );
 
+  const suggestions = useMemo(() => suggestMealsFromInventory(items), [items]);
+  const todayMeal = plannedMeals[0] || suggestions[0]?.title || 'Plan today’s meal';
+
+  const totalSpending = useMemo(
+    () => expenses.reduce((sum, e) => sum + (Number(e.total) || 0), 0),
+    [expenses]
+  );
+
   const handleAddItem = useCallback(
     (newItem, silent = false) => {
       const created = {
         ...newItem,
+        emoji: newItem.emoji || inferEmoji(newItem.name || ''),
+        category: newItem.category || inferCategory(newItem.name || ''),
+        key: newItem.key || matchIngredientKey(newItem.name || ''),
         id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       };
       setItems((prev) => [created, ...prev]);
@@ -108,27 +182,15 @@ export default function App() {
     const [last, ...rest] = recentTape;
     setRecentTape(rest);
     setItems((prev) => prev.filter((i) => i.id !== last.id));
-    notify(`Removed ${last.name} from inventory`);
+    notify(`Removed ${last.name} from kitchen`);
   }, [recentTape, notify]);
 
   const handleSaveBarcodeMemory = useCallback((code, meta) => {
     setBarcodeCache((prev) => ({ ...prev, [code]: meta }));
   }, []);
 
-  const handleDeleteBarcodeMemory = useCallback(
-    (code) => {
-      setBarcodeCache((prev) => {
-        const next = { ...prev };
-        delete next[code];
-        return next;
-      });
-      notify('Removed barcode from local memory');
-    },
-    [notify]
-  );
-
   const handleAddShopItem = useCallback(
-    (name, zone = 'Fridge', reason = 'Restock') => {
+    (name, zone = 'Pantry', reason = 'Restock', qty = '1 pack') => {
       const exists = shoppingList.some(
         (s) => s.name.toLowerCase() === name.toLowerCase() && !s.checked
       );
@@ -141,7 +203,7 @@ export default function App() {
           id: `shop-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           name,
           zone,
-          qty: '1 pack',
+          qty,
           checked: false,
           reason,
         },
@@ -155,7 +217,7 @@ export default function App() {
   const handleUpdateQty = useCallback((id, delta) => {
     setItems((prev) =>
       prev
-        .map((item) => (item.id === id ? { ...item, qty: item.qty + delta } : item))
+        .map((item) => (item.id === id ? { ...item, qty: Math.max(0, (item.qty || 1) + delta) } : item))
         .filter((item) => item.qty > 0)
     );
   }, []);
@@ -199,35 +261,19 @@ export default function App() {
       const target = items.find((i) => i.id === id);
       if (!target) return;
       const extended = addDaysToISO(target.expiryDate, 30);
-      if (target.qty > 1) {
-        const frozenCopy = {
-          ...target,
-          id: `inv-${Date.now()}-frz`,
-          qty: 1,
-          zone: 'Freezer',
-          expiryDate: extended,
-          storageTip: 'Frozen split pack — thaw overnight in the fridge before cooking.',
-        };
-        setItems((prev) => [
-          frozenCopy,
-          ...prev.map((i) => (i.id === id ? { ...i, qty: i.qty - 1 } : i)),
-        ]);
-        notify(`Split 1 ${target.name} to Freezer (+30d)`, 'success');
-      } else {
-        setItems((prev) =>
-          prev.map((i) =>
-            i.id === id
-              ? {
-                  ...i,
-                  zone: 'Freezer',
-                  expiryDate: extended,
-                  storageTip: 'Frozen to pause spoilage — use within ~30 days.',
-                }
-              : i
-          )
-        );
-        notify(`Moved ${target.name} to Freezer (+30d)`, 'success');
-      }
+      setItems((prev) =>
+        prev.map((i) =>
+          i.id === id
+            ? {
+                ...i,
+                zone: 'Freezer',
+                expiryDate: extended,
+                storageTip: 'Frozen to pause spoilage — use within ~30 days.',
+              }
+            : i
+        )
+      );
+      notify(`Moved ${target.name} to Freezer (+30d)`, 'success');
     },
     [items, notify]
   );
@@ -236,85 +282,41 @@ export default function App() {
     (id) => {
       const target = items.find((i) => i.id === id);
       if (!target) return;
-      const val = (target.price || 55) * Math.max(1, target.qty || 1);
+      const prevItems = items;
       setItems((prev) => prev.filter((i) => i.id !== id));
       setStats((prev) => ({
         ...prev,
-        savedValue: prev.savedValue + val,
         itemsRescued: prev.itemsRescued + Math.max(1, target.qty || 1),
-        weeklyHistory: prev.weeklyHistory.map((w, idx, arr) =>
-          idx === arr.length - 1 ? { ...w, saved: w.saved + val } : w
-        ),
       }));
-      notify(`Used ${target.name} — saved ₹${val}!`, 'success', {
-        label: 'Add to list',
-        onClick: () => handleAddShopItem(target.name, target.zone, 'Finished — restock'),
+      notify(`Marked ${target.name} used`, 'success', {
+        label: 'Undo',
+        onClick: () => setItems(prevItems),
       });
     },
-    [items, notify, handleAddShopItem]
+    [items, notify]
   );
 
   const handleTossItem = useCallback(
     (id) => {
       const target = items.find((i) => i.id === id);
       if (!target) return;
-      const val = (target.price || 55) * Math.max(1, target.qty || 1);
+      const prevItems = items;
+      const prevWaste = wasteLog;
+      const val = target.price ? Number(target.price) * Math.max(1, target.qty || 1) : null;
       setItems((prev) => prev.filter((i) => i.id !== id));
-      setStats((prev) => ({
+      setWasteLog((prev) => [
+        { id: `w-${Date.now()}`, name: target.name, reason: 'Forgotten', value: val, at: new Date().toISOString() },
         ...prev,
-        wastedValue: prev.wastedValue + val,
-        itemsWasted: prev.itemsWasted + Math.max(1, target.qty || 1),
-        weeklyHistory: prev.weeklyHistory.map((w, idx, arr) =>
-          idx === arr.length - 1 ? { ...w, wasted: w.wasted + val } : w
-        ),
-      }));
-      notify(`Tossed ${target.name} (₹${val} wasted)`, 'warn', {
-        label: 'Restock?',
-        onClick: () => handleAddShopItem(target.name, target.zone, 'Replaced expired item'),
+      ]);
+      notify(`Recorded disposal: ${target.name}`, 'warn', {
+        label: 'Undo',
+        onClick: () => {
+          setItems(prevItems);
+          setWasteLog(prevWaste);
+        },
       });
     },
-    [items, notify, handleAddShopItem]
-  );
-
-  const handleCookRecipe = useCallback(
-    (recipe) => {
-      const keysToDeduct = new Set(recipe.ingredients.map((i) => i.key));
-      let rescuedCount = 0;
-      const nextItems = [];
-      for (const item of items) {
-        if (item.key && keysToDeduct.has(item.key)) {
-          keysToDeduct.delete(item.key);
-          rescuedCount++;
-          if (item.qty > 1) {
-            nextItems.push({ ...item, qty: item.qty - 1 });
-          }
-        } else {
-          nextItems.push(item);
-        }
-      }
-      setItems(nextItems);
-
-      const saved = recipe.estimatedValueSaved || 90;
-      setStats((prev) => ({
-        ...prev,
-        savedValue: prev.savedValue + saved,
-        itemsRescued: prev.itemsRescued + Math.max(1, rescuedCount),
-        weeklyHistory: prev.weeklyHistory.map((w, idx, arr) =>
-          idx === arr.length - 1 ? { ...w, saved: w.saved + saved } : w
-        ),
-      }));
-      notify(`Cooked ${recipe.title}! Deducted ${rescuedCount} ingredients (+₹${saved} saved).`, 'success');
-    },
-    [items, notify]
-  );
-
-  const handleAddMissingToShop = useCallback(
-    (recipe) => {
-      recipe.missing.forEach((m) => {
-        handleAddShopItem(m.label.replace(/\s*\(.+\)/, ''), 'Fridge', `For ${recipe.title}`);
-      });
-    },
-    [handleAddShopItem]
+    [items, wasteLog, notify]
   );
 
   const handleToggleShopItem = useCallback((id) => {
@@ -327,43 +329,84 @@ export default function App() {
     setShoppingList((prev) => prev.filter((s) => s.id !== id));
   }, []);
 
-  const handleMoveCheckedToInventory = useCallback(() => {
+  const handleMoveCheckedToKitchen = useCallback(() => {
     const checked = shoppingList.filter((s) => s.checked);
     if (checked.length === 0) return;
-    const shelfDaysForZone = (zone) => {
-      if (zone === 'Spice Rack') return 180;
-      if (zone === 'Freezer') return 30;
-      if (zone === 'Pantry') return 21;
-      return 6;
-    };
     const restocked = checked.map((s) => ({
       id: `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       key: matchIngredientKey(s.name),
       name: s.name,
-      brand: 'Restocked',
+      brand: 'From shopping list',
       category: inferCategory(s.name),
-      zone: s.zone || 'Fridge',
+      zone: s.zone || 'Pantry',
       emoji: inferEmoji(s.name),
       qty: 1,
-      unit: s.qty || '1 pack',
-      expiryDate: addDaysToISO('', shelfDaysForZone(s.zone)),
+      unit: s.qty || 'pack',
+      expiryDate: '',
+      dateType: 'unknown',
       opened: false,
       openedDays: 3,
-      price: 65,
+      price: null,
       barcode: '',
-      storageTip: 'Restocked from your shopping list — update expiry if needed.',
+      storageTip: 'Moved from shopping list — confirm pack date.',
     }));
     setItems((prev) => [...restocked, ...prev]);
     setShoppingList((prev) => prev.filter((s) => !s.checked));
-    notify(`Moved ${checked.length} restocked item${checked.length > 1 ? 's' : ''} into inventory!`, 'success');
+    setActiveTab('kitchen');
+    notify(`Moved ${checked.length} item(s) to Kitchen with Date unknown`, 'success');
   }, [shoppingList, notify]);
 
+  function finishOnboarding(mode) {
+    setHousehold((h) => ({
+      ...h,
+      mode,
+      members: mode === 'shared' ? ['You', 'Roommate'] : ['You'],
+    }));
+    setOnboarded(true);
+  }
+
+  // First-launch Welcome screen (FreshMate UX Review page 12)
+  if (!onboarded) {
+    return (
+      <div className="fm-welcome-overlay">
+        <div className="fm-welcome-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div className="fm-logo-ring" />
+            <div>
+              <h1 style={{ fontFamily: 'var(--font-display)', fontSize: '1.85rem', lineHeight: 1.1 }}>
+                FreshMate
+              </h1>
+              <p className="fm-page-sub">A simpler kitchen for every household</p>
+            </div>
+          </div>
+
+          <button className="fm-method-card primary" onClick={() => finishOnboarding('personal')}>
+            <div>
+              <strong style={{ fontSize: '1.04rem' }}>Start my kitchen</strong>
+              <div className="fm-page-sub">Start tracking groceries on your own.</div>
+            </div>
+          </button>
+
+          <button className="fm-method-card" onClick={() => finishOnboarding('shared')}>
+            <div>
+              <strong style={{ fontSize: '1.04rem' }}>Use a shared kitchen</strong>
+              <div className="fm-page-sub">Set up a shared home with optional splits and cooking duties.</div>
+            </div>
+          </button>
+
+          <p className="fm-page-sub" style={{ textAlign: 'center', marginTop: 4 }}>
+            No address, sign-in, or payment details required.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   const navItems = [
-    { id: 'scanner', label: 'Checkout', shortLabel: 'Scan', icon: ScanBarcode },
-    { id: 'inventory', label: 'Inventory', shortLabel: 'Fridge', icon: Refrigerator, badge: items.length },
-    { id: 'recipes', label: 'Recipes', shortLabel: 'Cook', icon: ChefHat },
-    { id: 'alerts', label: 'Alerts', shortLabel: 'Alerts', icon: Bell, badge: urgentCount || null, urgent: urgentCount > 0 },
-    { id: 'insights', label: 'Insights & List', shortLabel: 'Insights', icon: BarChart3, badge: openShopCount || null },
+    { id: 'home', label: 'Home', icon: Home },
+    { id: 'kitchen', label: 'Kitchen', icon: Refrigerator, badge: items.length, urgent: urgentCount > 0 },
+    { id: 'shop', label: 'Shop', icon: ShoppingCart, badge: openShopCount || null },
+    { id: 'plan', label: 'Plan', icon: Utensils },
   ];
 
   return (
@@ -371,14 +414,24 @@ export default function App() {
       {/* Desktop Sidebar */}
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark">
-            <ScanBarcode size={20} />
-          </div>
+          <div className="fm-logo-ring" />
           <div>
-            <div className="brand-name">FreshBeep</div>
-            <div className="brand-sub">Home Checkout Counter</div>
+            <div className="brand-name">FreshMate</div>
+            <div className="brand-sub">
+              {household.name}
+              {household.mode === 'shared' ? ' · Shared' : ''}
+            </div>
           </div>
         </div>
+
+        <button
+          className="fm-add-cta"
+          style={{ marginTop: 8, marginBottom: 14, padding: '12px 14px', fontSize: '0.92rem' }}
+          onClick={() => setAddOpen(true)}
+        >
+          <Plus size={18} />
+          Add groceries
+        </button>
 
         <nav className="nav-list" aria-label="Main navigation">
           {navItems.map((item) => {
@@ -403,11 +456,18 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className="savings-mini">
-            <div className="savings-mini-label">Rescued this month</div>
-            <div className="savings-mini-value">₹{stats.savedValue.toLocaleString('en-IN')}</div>
-            <div className="savings-mini-meta">{stats.itemsRescued} groceries used on time</div>
-          </div>
+          <button
+            className="fm-btn-secondary"
+            style={{ width: '100%', justifyContent: 'space-between', marginBottom: 10 }}
+            onClick={() => setHouseholdOpen(true)}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <Users size={15} /> Household menu
+            </span>
+            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--primary)' }}>
+              {formatMoney(totalSpending, currency)}
+            </span>
+          </button>
 
           <button
             className={`audio-toggle ${audioEnabled ? 'on' : ''}`}
@@ -415,7 +475,7 @@ export default function App() {
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
               {audioEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
-              Checkout Beeps &amp; Voice
+              Scanner audio cues
             </span>
             <span style={{ fontSize: '0.72rem' }}>{audioEnabled ? 'ON' : 'OFF'}</span>
           </button>
@@ -425,37 +485,41 @@ export default function App() {
       {/* Mobile Top Header */}
       <header className="mobile-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-          <div className="brand-mark" style={{ width: 32, height: 32, borderRadius: 9 }}>
-            <ScanBarcode size={17} />
-          </div>
-          <span className="brand-name" style={{ fontSize: '1.16rem' }}>FreshBeep</span>
+          <div className="fm-logo-ring" style={{ width: 32, height: 32, borderRadius: 9 }} />
+          <span className="brand-name" style={{ fontSize: '1.16rem' }}>FreshMate</span>
         </div>
-        <button
-          className={`icon-btn`}
-          onClick={() => setAudioEnabled((v) => !v)}
-          aria-label="Toggle checkout audio cues"
-          style={audioEnabled ? { background: 'var(--primary-soft)', color: 'var(--primary)' } : undefined}
-        >
-          {audioEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
-        </button>
+        <div style={{ display: 'inline-flex', gap: 6 }}>
+          <button className="fm-btn-secondary" style={{ padding: '6px 10px', fontSize: '0.78rem' }} onClick={() => setHouseholdOpen(true)}>
+            <Users size={14} /> Menu
+          </button>
+          <button
+            className="icon-btn"
+            onClick={() => setAudioEnabled((v) => !v)}
+            aria-label="Toggle audio cues"
+            style={audioEnabled ? { background: 'var(--primary-soft)', color: 'var(--primary)' } : undefined}
+          >
+            {audioEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+          </button>
+        </div>
       </header>
 
       {/* Main Content */}
       <main className="main-content">
-        {activeTab === 'scanner' && (
-          <ScannerView
-            audioEnabled={audioEnabled}
-            barcodeCache={barcodeCache}
-            onSaveBarcodeMemory={handleSaveBarcodeMemory}
-            onAddItem={handleAddItem}
-            onUpdateItem={handleUpdateItem}
-            onUndoLast={handleUndoLast}
-            recentTape={recentTape}
-            notify={notify}
+        {activeTab === 'home' && (
+          <HomeView
+            items={items}
+            household={household}
+            currency={currency}
+            todayMeal={todayMeal}
+            hasPlannedMeal={plannedMeals.length > 0}
+            onOpenAdd={() => setAddOpen(true)}
+            onOpenKitchen={() => setActiveTab('kitchen')}
+            onOpenKitchenSoon={() => setActiveTab('kitchen')}
+            onOpenPlan={() => setActiveTab('plan')}
           />
         )}
 
-        {activeTab === 'inventory' && (
+        {activeTab === 'kitchen' && (
           <InventoryView
             items={items}
             onUpdateQty={handleUpdateQty}
@@ -464,44 +528,58 @@ export default function App() {
             onUpdateZone={handleUpdateZone}
             onConsumeItem={handleConsumeItem}
             onTossItem={handleTossItem}
-            onGoToScanner={() => setActiveTab('scanner')}
+            onGoToScanner={() => setAddOpen(true)}
           />
         )}
 
-        {activeTab === 'recipes' && (
-          <RecipesView
-            items={items}
-            onCookRecipe={handleCookRecipe}
-            onAddMissingToShop={handleAddMissingToShop}
-          />
-        )}
-
-        {activeTab === 'alerts' && (
-          <AlertsView
-            items={items}
-            onConsumeItem={handleConsumeItem}
-            onMoveToFreezer={handleMoveToFreezer}
-            onTossItem={handleTossItem}
-            onGoToRecipes={() => setActiveTab('recipes')}
-            notify={notify}
-          />
-        )}
-
-        {activeTab === 'insights' && (
-          <InsightsView
-            stats={stats}
+        {activeTab === 'shop' && (
+          <ShopView
             shoppingList={shoppingList}
-            barcodeCache={barcodeCache}
             onToggleShopItem={handleToggleShopItem}
             onAddShopItem={handleAddShopItem}
             onRemoveShopItem={handleRemoveShopItem}
-            onMoveCheckedToInventory={handleMoveCheckedToInventory}
-            onDeleteBarcodeMemory={handleDeleteBarcodeMemory}
+            onMoveCheckedToKitchen={handleMoveCheckedToKitchen}
           />
+        )}
+
+        {activeTab === 'plan' && (
+          <PlanView
+            items={items}
+            plannedMeals={plannedMeals}
+            household={household}
+            onAddPlannedMeal={(title) => {
+              if (!plannedMeals.includes(title)) {
+                setPlannedMeals((p) => [title, ...p]);
+                notify(`Added "${title}" to today's meals`, 'success');
+              }
+            }}
+            onRemovePlannedMeal={(title) => setPlannedMeals((p) => p.filter((x) => x !== title))}
+            onAddShopItem={handleAddShopItem}
+          />
+        )}
+
+        {activeTab === 'scanner' && (
+          <div>
+            <div style={{ marginBottom: 12 }}>
+              <button className="fm-btn-secondary" onClick={() => setActiveTab('home')}>
+                <ArrowLeft size={16} /> Back to Home
+              </button>
+            </div>
+            <ScannerView
+              audioEnabled={audioEnabled}
+              barcodeCache={barcodeCache}
+              onSaveBarcodeMemory={handleSaveBarcodeMemory}
+              onAddItem={handleAddItem}
+              onUpdateItem={handleUpdateItem}
+              onUndoLast={handleUndoLast}
+              recentTape={recentTape}
+              notify={notify}
+            />
+          </div>
         )}
       </main>
 
-      {/* Mobile Bottom Nav */}
+      {/* Mobile Bottom Nav — Four Persistent Tabs */}
       <nav className="bottom-nav" aria-label="Mobile navigation">
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -512,12 +590,38 @@ export default function App() {
               onClick={() => setActiveTab(item.id)}
             >
               <Icon size={19} />
-              <span>{item.shortLabel}</span>
+              <span>{item.label}</span>
               {item.urgent && <span className="bottom-dot-badge" />}
             </button>
           );
         })}
       </nav>
+
+      {/* Add Groceries Modal */}
+      <AddGroceriesModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onLaunchScanner={() => setActiveTab('scanner')}
+        onSaveManual={handleAddItem}
+        currency={currency}
+      />
+
+      {/* Household Menu Modal */}
+      <HouseholdPanel
+        open={householdOpen}
+        onClose={() => setHouseholdOpen(false)}
+        household={household}
+        setHousehold={setHousehold}
+        items={items}
+        expenses={expenses}
+        setExpenses={setExpenses}
+        wasteLog={wasteLog}
+        surplusOffers={surplusOffers}
+        setSurplusOffers={setSurplusOffers}
+        currency={currency}
+        setCurrency={setCurrency}
+        notify={notify}
+      />
 
       {/* Toast Notifications */}
       <div className="toast-stack" aria-live="polite">
@@ -537,13 +641,9 @@ export default function App() {
                   borderRadius: 7,
                   fontSize: '0.76rem',
                   fontWeight: 700,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
                   whiteSpace: 'nowrap',
                 }}
               >
-                <Plus size={12} />
                 {t.action.label}
               </button>
             )}
