@@ -111,6 +111,30 @@ const CASES = [
     expectedMfd: '2026-06-30',
     expectedExp: '',
   },
+  {
+    name: 'Can be used 36 months on the date of manufacturing',
+    input: 'CAN BE USED 36 MONTHS ON THE DATE OF MANUFACTURING MFD 05/2025',
+    expectedMfd: '2025-05-31',
+    expectedExp: '2028-05-31',
+  },
+  {
+    name: 'Valid for 12 months from mfg',
+    input: 'Valid for 12 months from MFG: 14/08/2026 MRP Rs. 120',
+    expectedMfd: '2026-08-14',
+    expectedExp: '2027-08-14',
+  },
+  {
+    name: 'Bare duration from date of manufacture',
+    input: '36 months from date of manufacture PKD 02/2026',
+    expectedMfd: '2026-02-28',
+    expectedExp: '2029-02-28',
+  },
+  {
+    name: 'Unlabeled single MFD with 12 months from packaging',
+    input: '03/2026 use within 12 months from packaging',
+    expectedMfd: '2026-03-31',
+    expectedExp: '2027-03-31',
+  },
 ];
 
 for (const tc of CASES) {

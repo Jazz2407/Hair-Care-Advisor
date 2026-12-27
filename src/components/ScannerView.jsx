@@ -38,6 +38,7 @@ import {
 import { playCheckoutBeep, speakCue } from '../utils/audio';
 import {
   detectBarcodeFromElement,
+  downscaleImageDataUrl,
   extractTextFastROI,
   extractTextWithGLMServer,
   extractTextWithOCR,
@@ -292,6 +293,13 @@ export default function ScannerView({
     };
   }, []);
 
+  // Pre-warm PP-OCRv5 mobile session once when scanner mounts so first capture is snappy
+  useEffect(() => {
+    if (mode === 'camera' || mode === 'upload') {
+      preloadFastOCR();
+    }
+  }, [mode]);
+
   const switchMode = (nextMode) => {
     if (nextMode !== 'camera') {
       stopCamera();
@@ -308,11 +316,23 @@ export default function ScannerView({
   // Process any captured canvas or image URL through barcode detection + OCR + date parser
   const analyzeImageSource = useCallback(
     async (imageUrl, sourceElementForBarcode = null) => {
+      const scanStartedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       setCapturedImageUrl(imageUrl);
       setIsScanningImage(true);
       setRawOcrText('');
-      setOcrProgress({ progress: 10, status: 'Checking for barcode...' });
+      setOcrProgress({ progress: 10, status: 'Preparing image...' });
 
+      // Shrink large 12MP mobile camera photos once up front for speed & memory safety
+      let workUrl = imageUrl;
+      if (!sourceElementForBarcode && typeof imageUrl === 'string' && imageUrl.startsWith('data:image/')) {
+        try {
+          workUrl = await downscaleImageDataUrl(imageUrl, 1024);
+        } catch {
+          workUrl = imageUrl;
+        }
+      }
+
+      setOcrProgress({ progress: 16, status: 'Checking for barcode...' });
       let detectedCode = '';
       let productMeta = null;
 
@@ -326,7 +346,7 @@ export default function ScannerView({
           await new Promise((resolve, reject) => {
             img.onload = resolve;
             img.onerror = reject;
-            img.src = imageUrl;
+            img.src = workUrl;
           });
           detectedCode = await detectBarcodeFromElement(img);
         }
@@ -343,18 +363,26 @@ export default function ScannerView({
         // Continue to OCR even if barcode check fails
       }
 
-      // OCR step (PP-OCRv5 ONNX with Tesseract fallback)
+      // Fast-first OCR step (PP-OCRv5 at 960px, 7s time budget, stops as soon as EXP locks)
       let ocrText = '';
       let ocrEngine = '';
       try {
-        const res = await extractTextWithOCR(imageUrl, (p) => {
-          setOcrProgress({
-            progress: Math.max(25, Math.min(98, p.progress)),
-            status: p.status,
-          });
-        });
+        const res = await extractTextWithOCR(
+          workUrl,
+          (p) => {
+            setOcrProgress({
+              progress: Math.max(25, Math.min(98, p.progress)),
+              status: p.status,
+            });
+          },
+          { fastMode: true, timeBudgetMs: 7000 }
+        );
         ocrText = typeof res === 'string' ? res : res?.text || '';
-        ocrEngine = typeof res === 'string' ? 'OCR' : res?.engine || 'PP-OCRv5 ONNX';
+        const elapsedSec = (
+          ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - scanStartedAt) /
+          1000
+        ).toFixed(1);
+        ocrEngine = `${typeof res === 'string' ? 'OCR' : res?.engine || 'PP-OCRv5 Fast'} (${elapsedSec}s)`;
       } catch {
         ocrText = '';
         ocrEngine = '';
@@ -469,7 +497,10 @@ export default function ScannerView({
         let engine = '';
 
         try {
-          const fullRes = await extractTextWithOCR(job.fullDataUrl);
+          const fullRes = await extractTextWithOCR(job.fullDataUrl, undefined, {
+            fastMode: false,
+            timeBudgetMs: 25000,
+          });
           ocrText = typeof fullRes === 'string' ? fullRes : fullRes?.text || '';
           engine = typeof fullRes === 'string' ? 'OCR' : fullRes?.engine || 'PP-OCRv5 ONNX';
           parsed = parseExpiryFromOCR(ocrText);

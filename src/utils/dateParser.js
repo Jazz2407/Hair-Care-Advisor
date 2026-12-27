@@ -16,7 +16,9 @@ const MONTH_MAP = {
 const WORD_NUM = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
   seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
-  eighteen: 18, twentyfour: 24,
+  fifteen: 15, eighteen: 18, twenty: 20, twentyfour: 24,
+  'twenty four': 24, 'twenty-four': 24, thirty: 30,
+  thirtysix: 36, 'thirty six': 36, 'thirty-six': 36,
 };
 
 function normalizeYear(y) {
@@ -191,15 +193,29 @@ export function parseExpiryFromOCR(rawText = '') {
   const lower = cleaned.toLowerCase();
 
   // Check relative shelf-life wording:
-  // e.g. "BEST BEFORE 6 MONTHS FROM PACKAGING", "BEST BEFORE 9 MOS FROM PKD",
-  // "BEST BEFORE 180 DAYS", "USE WITHIN 7 DAYS", "BB 24 MONTHS FROM MFG"
-  const relMatch = lower.match(
-    /(?:best\s*(?:[a-z]\s+)?before|use\s*within|use\s*in|shelf\s*life|bbd|bb)[^0-9a-z]{0,14}(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|eighteen|twentyfour)\s*(day\w*|d|week\w*|wk\w*|month\w*|mo\w*|year\w*|yr\w*)\b/i
-  );
+  // e.g. "BEST BEFORE 6 MONTHS FROM PACKAGING", "CAN BE USED 36 MONTHS ON THE DATE OF MANUFACTURING",
+  // "USE WITHIN 12 MONTHS FROM MFG", "VALID FOR 24 MONTHS FROM MFD", "36 MONTHS FROM DATE OF MANUFACTURE"
+  const numToken =
+    '(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|eighteen|twenty[\\s-]?four|twenty|thirty[\\s-]?six|thirty)';
+  const unitToken = '(day\\w*|d|week\\w*|wk\\w*|month\\w*|mo\\w*|year\\w*|yr\\w*)\\b';
+  const relMatch =
+    lower.match(
+      new RegExp(
+        `(?:best\\s*(?:[a-z]\\s+)?before|best\\s*used\\s*(?:within|before|up\\s*to|upto)?|can\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|to\\s*be\\s*used\\s*(?:within|for|up\\s*to|upto|before)?|consume\\s*(?:within|before)|use\\s*(?:within|in|before|for|up\\s*to|upto)|valid(?:ity)?\\s*(?:for|up\\s*to|upto|is)?|good\\s*(?:for|up\\s*to|upto)|expires?\\s*(?:in|within|after)|expiry\\s*:?|shelf\\s*life|bbd|bb)[^0-9a-z]{0,18}${numToken}\\s*${unitToken}`,
+        'i'
+      )
+    ) ||
+    lower.match(
+      new RegExp(
+        `${numToken}\\s*${unitToken}[^0-9a-z]{0,12}(?:from|on|of|after)\\s+(?:the\\s+)?(?:date\\s+of\\s+)?(?:mfd|mfg|manufactur\\w*|pkd|pkg|packag\\w*|prod\\w*)`,
+        'i'
+      )
+    );
 
   let relativeOffset = null;
   if (relMatch) {
-    const qty = /^\d+$/.test(relMatch[1]) ? parseInt(relMatch[1], 10) : WORD_NUM[relMatch[1].toLowerCase()];
+    const rawNum = relMatch[1].toLowerCase().replace(/\s+/g, ' ');
+    const qty = /^\d+$/.test(rawNum) ? parseInt(rawNum, 10) : WORD_NUM[rawNum] || WORD_NUM[rawNum.replace(/[\s-]/g, '')];
     const unit = relMatch[2].toLowerCase();
     if (qty && qty <= 1200) {
       if (unit === 'd' || unit.startsWith('day')) relativeOffset = { days: qty, label: `${qty} day${qty > 1 ? 's' : ''}` };
@@ -450,6 +466,22 @@ export function parseExpiryFromOCR(rawText = '') {
       matchedSnippet: `${earliest.snippet} → ${latest.snippet}`,
       mfdDate: earliest.iso,
       rule: 'date-pair',
+    };
+  }
+
+  // Single date + relative wording when the MFD keyword was clipped/unlabeled
+  if (relativeOffset && uniqueByIso.length === 1) {
+    const only = uniqueByIso[0];
+    let base = new Date(only.date.getTime());
+    if (relativeOffset.days) base.setDate(base.getDate() + relativeOffset.days);
+    if (relativeOffset.months) base = addMonthsClamped(base, relativeOffset.months);
+    return {
+      isoDate: formatISODate(base),
+      confidence: 'high',
+      source: `Calculated from date (${only.snippet}) + ${relativeOffset.label}`,
+      matchedSnippet: `${only.snippet} + ${relativeOffset.label}`,
+      mfdDate: only.iso,
+      rule: 'mfd-plus-duration',
     };
   }
 

@@ -164,8 +164,23 @@ function imageToRotatedCanvas(img, angleDeg = 0, maxDim = 1400) {
  */
 export async function rotateImageDataUrl(imageSrc, angleDeg = 90) {
   const img = await loadImageElement(imageSrc);
-  const canvas = imageToRotatedCanvas(img, angleDeg, 1600);
-  return canvas.toDataURL('image/jpeg', 0.92);
+  const canvas = imageToRotatedCanvas(img, angleDeg, 1280);
+  return canvas.toDataURL('image/jpeg', 0.9);
+}
+
+/**
+ * Downscale large mobile camera shots (e.g. 4000x3000) once up front so decoding,
+ * barcode lookup, and OCR stay fast and avoid mobile memory spikes.
+ */
+export async function downscaleImageDataUrl(imageSrc, maxDim = 1024) {
+  const img = await loadImageElement(imageSrc);
+  const natW = img.naturalWidth || img.width;
+  const natH = img.naturalHeight || img.height;
+  if (Math.max(natW, natH) <= maxDim) {
+    return imageSrc;
+  }
+  const canvas = imageToRotatedCanvas(img, 0, maxDim);
+  return canvas.toDataURL('image/jpeg', 0.88);
 }
 
 function scoreOCR(text) {
@@ -250,28 +265,36 @@ function pickBrandLine(candidates) {
   return best;
 }
 
-async function runPaddleMultiAngle(imageSrc, onProgress) {
-  onProgress?.({ progress: 22, status: 'Loading PP-OCRv5 ONNX model (cached after first use)...' });
+async function runPaddleMultiAngle(imageSrc, onProgress, options = {}) {
+  const { fastMode = true, timeBudgetMs = fastMode ? 7000 : 30000 } = options;
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const timeExceeded = () =>
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt >= timeBudgetMs;
+
+  onProgress?.({ progress: 22, status: 'Reading label with PP-OCRv5...' });
   const service = await getPaddleService();
   const img = await loadImageElement(imageSrc);
 
-  // Check natural orientation first, then sideways (270° = vertical jar lids like Eastern), then 90° and 180°
-  const angles = [0, 270, 90, 180];
+  // Fast mode: check 0° first (960px), then sideways (270°, 90°). Stop immediately once a high-confidence date is locked.
+  const angles = fastMode ? [0, 270, 90] : [0, 270, 90, 180];
+  const maxDim = fastMode ? 960 : 1400;
+  const earlyExitScore = fastMode ? 100 : 155;
   let bestText = '';
   let bestScore = -1;
   const brandCandidates = [];
 
   for (let i = 0; i < angles.length; i++) {
+    if (i > 0 && timeExceeded()) break;
     const angle = angles[i];
     onProgress?.({
-      progress: 32 + i * 14,
+      progress: 32 + i * 18,
       status:
         angle === 0
           ? 'Scanning label with PP-OCRv5...'
           : `Checking rotated text (${angle}°)...`,
     });
 
-    const canvas = imageToRotatedCanvas(img, angle, 1400);
+    const canvas = imageToRotatedCanvas(img, angle, maxDim);
     const res = await service.recognize(canvas, { flatten: true });
     const txt = (res?.text || '').trim();
     if (!txt) continue;
@@ -289,15 +312,24 @@ async function runPaddleMultiAngle(imageSrc, onProgress) {
       bestText = txt;
     }
 
-    // Stage-2 Auto-Zoom: try 2x first (keeps dot-matrix slashes crisp on Tetra Pak strips),
-    // then 3x (for tiny multi-line stamps on wide jar lids like Eastern) if still missing EXP or MFD.
-    if (scored.parsed.confidence !== 'high' || !scored.parsed.mfdDate) {
-      for (const zScale of [2.0, 3.0]) {
+    if (bestScore >= earlyExitScore) {
+      break;
+    }
+
+    // Stage-2 Auto-Zoom: in fastMode run at most ONE 2x zoom on angle 0° when digits are spotted without high confidence.
+    const shouldZoom = fastMode
+      ? angle === 0 && scored.score >= 3 && scored.parsed.confidence !== 'high' && !timeExceeded()
+      : scored.parsed.confidence !== 'high' || !scored.parsed.mfdDate;
+
+    if (shouldZoom) {
+      const scales = fastMode ? [2.0] : [2.0, 3.0];
+      for (const zScale of scales) {
+        if (timeExceeded()) break;
         const zoomCanvas = buildAutoZoomCrop(canvas, res?.results, zScale);
         if (!zoomCanvas) break;
         onProgress?.({
-          progress: Math.min(92, 38 + i * 14),
-          status: `Zooming into date stamp (${zScale}×) for precision read...`,
+          progress: Math.min(92, 42 + i * 18),
+          status: `Zooming into date stamp (${zScale}×)...`,
         });
         const zRes = await service.recognize(zoomCanvas, { flatten: true });
         const zTxt = (zRes?.text || '').trim();
@@ -307,25 +339,26 @@ async function runPaddleMultiAngle(imageSrc, onProgress) {
             bestScore = zScored.score;
             bestText = zTxt;
           }
-          if (zScored.parsed.confidence === 'high' && zScored.parsed.mfdDate) break;
+          if (zScored.score >= earlyExitScore) break;
         }
       }
     }
 
-    if (bestScore >= 155) {
+    if (bestScore >= earlyExitScore) {
       break;
     }
   }
 
-  // Stage-3 Dual-Model Recovery: PP-OCRv5 occasionally drops short stacked lines (especially MFD or stacked dates).
-  // Require score >= 155 (high-confidence EXP + MFD + strong rule) before skipping PP-OCRv4 recovery.
-  let engineLabel = 'PP-OCRv5 ONNX';
-  if (bestScore < 155) {
+  // Stage-3 Dual-Model Recovery (PP-OCRv4 + Diagonal Tilt): only run when fastMode is disabled
+  // (e.g. non-blocking background queue or explicit Deep Scan) so foreground mobile clicks stay fast.
+  let engineLabel = fastMode ? 'PP-OCRv5 Fast' : 'PP-OCRv5 ONNX';
+  if (!fastMode && bestScore < 155 && !timeExceeded()) {
     try {
       onProgress?.({ progress: 84, status: 'Running PP-OCRv4 second-opinion pass...' });
       const v4Service = await getPaddleV4Service();
       for (const angle of [0, 270, 90, 180]) {
-        const canvas = imageToRotatedCanvas(img, angle, 1400);
+        if (timeExceeded()) break;
+        const canvas = imageToRotatedCanvas(img, angle, 1280);
         const v4Res = await v4Service.recognize(canvas, { flatten: true });
         const v4Txt = (v4Res?.text || '').trim();
         if (!v4Txt) continue;
@@ -343,12 +376,12 @@ async function runPaddleMultiAngle(imageSrc, onProgress) {
         if (bestScore >= 155) break;
       }
 
-      // Stage-4 Diagonal Tilt Recovery: handles angled stamps (e.g. 18°–35° dot-matrix lids)
-      // only when orthogonal passes failed to lock a high-confidence expiry date.
-      if (bestScore < 100) {
+      // Stage-4 Diagonal Tilt Recovery: handles angled stamps (14°–32° dot-matrix lids)
+      if (bestScore < 100 && !timeExceeded()) {
         onProgress?.({ progress: 92, status: 'Checking diagonal stamp angles...' });
         for (const tilt of [-22, 22, -32, 32, -14, 14]) {
-          const canvas = imageToRotatedCanvas(img, tilt, 1400);
+          if (timeExceeded()) break;
+          const canvas = imageToRotatedCanvas(img, tilt, 1280);
           const tRes = await v4Service.recognize(canvas, { flatten: true });
           const tTxt = (tRes?.text || '').trim();
           if (!tTxt) continue;
@@ -366,14 +399,15 @@ async function runPaddleMultiAngle(imageSrc, onProgress) {
     }
   }
 
-  // Merge the cleanest brand/product text from another angle (e.g. "Eastern" from 0°)
+  // Merge the cleanest brand/product text from another angle
   // if it isn't already present in the winning date readout.
   const brand = pickBrandLine(brandCandidates);
   const text =
     brand && bestText && !bestText.toLowerCase().includes(brand.toLowerCase())
       ? `${brand}\n${bestText}`
       : bestText || brand;
-  return { text, engine: engineLabel };
+  const elapsedMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt);
+  return { text, engine: engineLabel, ms: elapsedMs };
 }
 
 /**
@@ -400,20 +434,20 @@ async function runTesseractFallback(imageSrc, onProgress) {
 }
 
 /**
- * Run open-source on-device OCR using PP-OCRv5 EN Mobile (ONNX Runtime Web / WebGPU)
- * with multi-orientation color scanning and automatic Tesseract.js fallback.
- * Returns { text, engine } where engine is 'PP-OCRv5 ONNX' or 'Tesseract Fallback'.
+ * Run open-source on-device OCR using PP-OCRv5 EN Mobile (ONNX Runtime Web / WebGPU).
+ * Defaults to fastMode=true with a 7s time budget for snappy mobile scanning.
+ * Pass { fastMode: false } for full multi-angle V5+V4+tilt recovery.
  */
-export async function extractTextWithOCR(imageSrc, onProgress) {
+export async function extractTextWithOCR(imageSrc, onProgress, options = {}) {
   if (typeof document !== 'undefined') {
     try {
-      return await runPaddleMultiAngle(imageSrc, onProgress);
+      return await runPaddleMultiAngle(imageSrc, onProgress, options);
     } catch (err) {
       console.warn('PP-OCRv5 unavailable, falling back to Tesseract.js:', err);
     }
   }
   const text = await runTesseractFallback(imageSrc, onProgress);
-  return { text, engine: 'Tesseract Fallback' };
+  return { text, engine: 'Tesseract Fallback', ms: 0 };
 }
 
 /**
