@@ -147,6 +147,24 @@ const CASES = [
     expectedMfd: '2026-07-31',
     expectedExp: '2029-07-31',
   },
+  {
+    name: 'Month-only Rasna (04/2026 + 18 months -> end of month)',
+    input: 'RASNA PKD 04/2026 BEST BEFORE 18 MONTHS FROM PACKAGING',
+    expectedMfd: '2026-04-30',
+    expectedExp: '2027-10-31',
+  },
+  {
+    name: 'Month-only Dabur Honey (09/2026 + 18 months -> end of month)',
+    input: 'DABUR HONEY MFD 09/2026 BEST BEFORE 18 MONTHS FROM MFG',
+    expectedMfd: '2026-09-30',
+    expectedExp: '2028-03-31',
+  },
+  {
+    name: 'Month-only Lakme Leap Year (02/2026 + 24 months -> Feb 29)',
+    input: 'Shelf life 24 months from MFD 02/2026',
+    expectedMfd: '2026-02-28',
+    expectedExp: '2028-02-29',
+  },
 ];
 
 for (const tc of CASES) {

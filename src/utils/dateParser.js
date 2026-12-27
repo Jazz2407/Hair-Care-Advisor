@@ -58,6 +58,11 @@ export function addDaysToISO(iso, days) {
   return formatISODate(base);
 }
 
+export function addMonthsToISO(iso, months) {
+  const base = iso ? new Date(`${iso}T00:00:00`) : new Date();
+  return formatISODate(addMonthsClamped(base, months));
+}
+
 export function getDaysRemaining(isoDate) {
   if (!isoDate) return 999;
   const now = new Date();
@@ -230,7 +235,7 @@ export function parseExpiryFromOCR(rawText = '') {
 
   const overlaps = (start, end) => seenSpans.some((s) => start < s.end && end > s.start);
 
-  const pushCandidate = (date, start, end, snippet, formatScore) => {
+  const pushCandidate = (date, start, end, snippet, formatScore, monthOnly = false) => {
     if (!date || overlaps(start, end)) return;
     seenSpans.push({ start, end });
     const { kind, bonus } = classifyLookback(lower, start);
@@ -241,6 +246,7 @@ export function parseExpiryFromOCR(rawText = '') {
       priority: formatScore + bonus,
       snippet: snippet.trim(),
       start,
+      monthOnly,
     });
   };
 
@@ -351,7 +357,7 @@ export function parseExpiryFromOCR(rawText = '') {
     const year = normalizeYear(m[2]);
     if (year !== null && monthIdx !== undefined) {
       const endOfMonth = new Date(year, monthIdx + 1, 0);
-      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 26);
+      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 26, true);
     }
   }
 
@@ -363,7 +369,7 @@ export function parseExpiryFromOCR(rawText = '') {
     const monthIdx = parseInt(m[1], 10) - 1;
     const year = parseInt(m[2], 10);
     const endOfMonth = new Date(year, monthIdx + 1, 0);
-    pushCandidate(endOfMonth, start, start + m[0].length, m[0], 26);
+    pushCandidate(endOfMonth, start, start + m[0].length, m[0], 26, true);
   }
 
   // 7a) MM/YY / MM-YY (very common on Indian masala, pharma & cosmetics: "08/26", "07-28")
@@ -375,7 +381,7 @@ export function parseExpiryFromOCR(rawText = '') {
     const year = normalizeYear(m[2]);
     if (year !== null) {
       const endOfMonth = new Date(year, monthIdx + 1, 0);
-      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 24);
+      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 24, true);
     }
   }
 
@@ -389,7 +395,7 @@ export function parseExpiryFromOCR(rawText = '') {
     const year = parseInt(m[2], 10);
     if (year >= 2020 && year <= 2040) {
       const endOfMonth = new Date(year, monthIdx + 1, 0);
-      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 22);
+      pushCandidate(endOfMonth, start, start + m[0].length, m[0], 22, true);
     }
   }
 
@@ -433,16 +439,19 @@ export function parseExpiryFromOCR(rawText = '') {
 
   // MFD/PKD + relative shelf life ("BEST BEFORE 6 MONTHS FROM PKD")
   if (mfdCandidates.length > 0 && relativeOffset) {
-    const orig = mfdCandidates[0].date;
-    let base = new Date(orig.getTime());
+    const mfdItem = mfdCandidates[0];
+    let base = new Date(mfdItem.date.getTime());
     if (relativeOffset.days) base.setDate(base.getDate() + relativeOffset.days);
-    if (relativeOffset.months) base = addMonthsClamped(base, relativeOffset.months);
+    if (relativeOffset.months) {
+      base = addMonthsClamped(base, relativeOffset.months);
+      if (mfdItem.monthOnly) base = new Date(base.getFullYear(), base.getMonth() + 1, 0);
+    }
     return {
       isoDate: formatISODate(base),
       confidence: 'high',
-      source: `Calculated from MFD/PKD (${mfdCandidates[0].snippet}) + ${relativeOffset.label}`,
-      matchedSnippet: `${mfdCandidates[0].snippet} + ${relativeOffset.label}`,
-      mfdDate: mfdCandidates[0].iso,
+      source: `Calculated from MFD/PKD (${mfdItem.snippet}) + ${relativeOffset.label}`,
+      matchedSnippet: `${mfdItem.snippet} + ${relativeOffset.label}`,
+      mfdDate: mfdItem.iso,
       rule: 'mfd-plus-duration',
     };
   }
@@ -474,7 +483,10 @@ export function parseExpiryFromOCR(rawText = '') {
     const only = uniqueByIso[0];
     let base = new Date(only.date.getTime());
     if (relativeOffset.days) base.setDate(base.getDate() + relativeOffset.days);
-    if (relativeOffset.months) base = addMonthsClamped(base, relativeOffset.months);
+    if (relativeOffset.months) {
+      base = addMonthsClamped(base, relativeOffset.months);
+      if (only.monthOnly) base = new Date(base.getFullYear(), base.getMonth() + 1, 0);
+    }
     return {
       isoDate: formatISODate(base),
       confidence: 'high',

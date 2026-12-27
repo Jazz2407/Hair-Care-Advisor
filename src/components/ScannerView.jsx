@@ -30,6 +30,7 @@ import {
 } from '../data/seedData';
 import {
   addDaysToISO,
+  addMonthsToISO,
   formatFriendlyDate,
   formatShortDate,
   getFreshnessTier,
@@ -1494,20 +1495,36 @@ export default function ScannerView({
                           value={draft.expiryDate}
                           onChange={(e) => setDraft({ ...draft, expiryDate: e.target.value })}
                         />
-                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
+                          {draft.mfdDate && (
+                            <span style={{ fontSize: '0.68rem', color: 'var(--primary)', fontWeight: 600, marginRight: 2 }}>
+                              From MFD:
+                            </span>
+                          )}
                           {[
                             { label: '+3d', days: 3 },
                             { label: '+7d', days: 7 },
-                            { label: '+1m', days: 30 },
-                            { label: '+6m', days: 180 },
-                            { label: '+1y', days: 365 },
+                            { label: '+1m', months: 1 },
+                            { label: '+6m', months: 6 },
+                            { label: '+1y', months: 12 },
+                            { label: '+2y', months: 24 },
+                            { label: '+3y', months: 36 },
                           ].map((p) => (
                             <button
                               key={p.label}
                               type="button"
                               className="btn btn-secondary btn-sm"
                               style={{ padding: '3px 8px', minHeight: 28, fontSize: '0.73rem' }}
-                              onClick={() => setDraft({ ...draft, expiryDate: addDaysToISO('', p.days) })}
+                              onClick={() => {
+                                const base = draft.mfdDate || '';
+                                const nextExp = p.months ? addMonthsToISO(base, p.months) : addDaysToISO(base, p.days);
+                                setDraft({ ...draft, expiryDate: nextExp });
+                              }}
+                              title={
+                                draft.mfdDate
+                                  ? `Add ${p.label} from MFD (${formatFriendlyDate(draft.mfdDate)})`
+                                  : `Add ${p.label} from today`
+                              }
                             >
                               {p.label}
                             </button>
@@ -1516,7 +1533,7 @@ export default function ScannerView({
                       </label>
 
                       <label className="field">
-                        <span className="field-label">Barcode (EAN / UPC)</span>
+                        <span className="field-label">Barcode / QR Code (EAN / UPC / QR)</span>
                         <div style={{ display: 'flex', gap: 6 }}>
                           <input
                             className="input mono"

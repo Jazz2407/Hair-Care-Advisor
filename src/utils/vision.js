@@ -357,6 +357,26 @@ async function runPaddleMultiAngle(imageSrc, onProgress, options = {}) {
   // Stage-3 Dual-Model Recovery (PP-OCRv4 + Diagonal Tilt): only run when fastMode is disabled
   // (e.g. non-blocking background queue or explicit Deep Scan) so foreground mobile clicks stay fast.
   let engineLabel = fastMode ? 'PP-OCRv5 Fast' : 'PP-OCRv5 ONNX';
+  // Targeted shelf-life rescue: when fastMode locks an MFD (e.g. "07/26") without EXP,
+  // try one crisp 1024px 0° pass to read small "Use by 36 months..." text above the stamp box.
+  if (fastMode && bestText && !timeExceeded()) {
+    const curParsed = parseExpiryFromOCR(bestText);
+    if (curParsed.mfdDate && !curParsed.isoDate) {
+      onProgress?.({ progress: 82, status: 'Checking shelf-life text above MFD...' });
+      await yieldFrame();
+      const hiCanvas = imageToRotatedCanvas(img, 0, 1024);
+      const hiRes = await service.recognize(hiCanvas, { flatten: true });
+      const hiTxt = (hiRes?.text || '').trim();
+      if (hiTxt) {
+        const hiScored = scoreOCR(hiTxt);
+        if (hiScored.score > bestScore) {
+          bestScore = hiScored.score;
+          bestText = hiTxt;
+          engineLabel = 'PP-OCRv5 Fast (HD)';
+        }
+      }
+    }
+  }
   if (!fastMode && bestScore < 155 && !timeExceeded()) {
     try {
       onProgress?.({ progress: 84, status: 'Running PP-OCRv4 second-opinion pass...' });

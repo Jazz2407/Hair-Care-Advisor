@@ -1575,7 +1575,7 @@ p {
 
   .main-content {
     margin-left: 0;
-    padding: 16px 14px calc(92px + env(safe-area-inset-bottom, 0px));
+    padding: 16px 14px calc(108px + env(safe-area-inset-bottom, 0px));
     width: 100%;
     max-width: 100%;
   }
