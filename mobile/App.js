@@ -24,6 +24,7 @@ import {
   addMonthsToISO,
   formatFriendlyDate,
   getFreshnessTier,
+  parseExpiryFromOCR,
 } from './src/utils/dateParser.js';
 import {
   computeBase64Digest,
@@ -64,6 +65,36 @@ Notifications.setNotificationHandler({
   }),
 });
 
+function filterBlocksToGuideBox(result, photo) {
+  const fullText = String(result?.text || '').trim();
+  const blocks = Array.isArray(result?.blocks) ? result.blocks : [];
+  const imgW = Number(photo?.width) || 0;
+  const imgH = Number(photo?.height) || 0;
+  if (!blocks.length || imgW <= 0 || imgH <= 0) return fullText;
+
+  const inside = blocks.filter((block) => {
+    const f = block?.frame;
+    if (!f || !Number.isFinite(f.left) || !Number.isFinite(f.top)) return false;
+    const cx = (f.left + (Number(f.width) || 0) / 2) / imgW;
+    const cy = (f.top + (Number(f.height) || 0) / 2) / imgH;
+    return cy >= 0.18 && cy <= 0.82 && cx >= 0.04 && cx <= 0.96;
+  });
+
+  if (!inside.length) return fullText;
+  const filteredText = inside
+    .map((b) => String(b?.text || '').trim())
+    .filter(Boolean)
+    .join('\n');
+  if (!filteredText) return fullText;
+
+  // Prefer guide-box text whenever it contains a date; otherwise fall back to full frame
+  const parsedFiltered = parseExpiryFromOCR(filteredText);
+  if (parsedFiltered.isoDate || parsedFiltered.mfdDate) {
+    return filteredText;
+  }
+  return fullText;
+}
+
 /**
  * OCR priority:
  *  1) Custom self-hosted GLM-OCR server (if user entered a URL in OCR tab)
@@ -100,7 +131,7 @@ async function recognizeTextFromPhoto(photo, settings) {
   if (mlKit?.recognize && photo?.uri) {
     const result = await mlKit.recognize(photo.uri);
     return {
-      text: String(result?.text || '').trim(),
+      text: filterBlocksToGuideBox(result, photo),
       engine: 'Google ML Kit (Offline)',
     };
   }
@@ -171,7 +202,11 @@ export default function App() {
   const lastDigestRef = useRef('');
   const controllerRef = useRef(null);
   if (!controllerRef.current) {
-    controllerRef.current = createZeroTapController({ cooldownMs: 12000 });
+    controllerRef.current = createZeroTapController({
+      cooldownMs: 12000,
+      requiredVotes: HAS_NATIVE_MLKIT ? 2 : 1,
+      allowRelativeFromToday: false,
+    });
   }
 
   useEffect(() => {
@@ -334,6 +369,7 @@ export default function App() {
         barcode: '',
         productMeta: null,
         ocrText,
+        bypassVoting: manual,
       });
 
       if (!result.accepted) {
@@ -341,6 +377,14 @@ export default function App() {
           setPausedAfterSave(true);
           setBanner('Already saved — tap "Scan Next" for a new product');
           setBannerTone('ok');
+        } else if (result.reason === 'confirming') {
+          const candDate = result.candidate?.expiryDate || result.candidate?.mfdDate || '';
+          const label = candDate ? formatFriendlyDate(candDate) : 'date';
+          setBanner(`Confirming ${label} (${result.votes}/${result.required}) — hold steady…`);
+          setBannerTone('idle');
+        } else if (result.reason === 'needs_mfd') {
+          setBanner('Found duration only — point at MFD date');
+          setBannerTone('warn');
         } else if (manual) {
           setBanner('No MFD / EXP date detected yet — hold closer & steady.');
           setBannerTone('warn');
@@ -391,11 +435,13 @@ export default function App() {
   // Only auto-check when autoScan is ON, NOT paused after saving a product, and on Date Scan tab
   useEffect(() => {
     if (!autoScan || pausedAfterSave || !permission?.granted || tab !== 'scan') return undefined;
+    const useFastOfflineLoop = HAS_NATIVE_MLKIT && !String(settings?.customEndpoint || '').trim();
+    const intervalMs = useFastOfflineLoop ? 750 : 3500;
     const timer = setInterval(() => {
       if (!busyRef.current) {
         scanCurrentFrame(false);
       }
-    }, 3500);
+    }, intervalMs);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoScan, pausedAfterSave, permission?.granted, tab, settings]);

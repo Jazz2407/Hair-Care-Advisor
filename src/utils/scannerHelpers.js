@@ -2,7 +2,7 @@
 // Kept pure & DOM-free so both the web app, native mobile app, and Node tests share identical logic.
 
 const METADATA_NOISE_RE =
-  /\b(?:NET\s*(?:QTY|WT|VOL|WEIGHT|CONTENT|QUANTITY)|INCL\.?\s*(?:OF\s*)?ALL\s*TAXES|UNIT\s*SALE\s*PRICE|USP|PER\s*(?:ML|GM?|KG|UNIT)|MFD\s*BY|MANUFACTURED\s*BY|MARKETED\s*BY|RGD\.?\s*OFFICE|CUSTOMER\s*CARE|FOR\s*QUERIES|FEEDBACK|TOLL\s*FREE|EMAIL|WWW\.|\.COM|ADDRESS|PIN\s*CODE|FSSAI|LIC\.?\s*NO|BATCH\s*NO|KEEP\s*(?:OUT|AWAY|IN\s*A\s*COOL)|FOR\s*EXTERNAL\s*USE|INGREDIENTS|DIRECTIONS|MADE\s*IN\s*INDIA|DERMATOLOGICALLY|TESTED\s*FORMULATION|FORMULATION|CLINICALLY\s*TESTED|PARABEN\s*FREE|SULPHATE\s*FREE|MINERAL\s*OIL\s*FREE|SILICONE\s*FREE|CRUELTY\s*FREE|BEST\s*BEFORE|USE\s*(?:BY|BEFORE|WITHIN)|DATE\s*OF\s*MANUFACTUR)\b/i;
+  /\b(?:NET\s*(?:QTY|WT|VOL|WEIGHT|CONTENT|QUANTITY)|INCL\.?\s*(?:OF\s*)?ALL\s*TAXES|UNIT\s*SALE\s*PRICE|USP|PER\s*(?:ML|GM?|KG|UNIT)|MFD\s*BY|MANUFACTURED\s*BY|MARKETED\s*BY|RGD\.?\s*OFFICE|CUSTOMER\s*CARE|FOR\s*QUERIES|FEEDBACK|TOLL\s*FREE|EMAIL|WWW\.|\.COM|ADDRESS|PIN\s*CODE|FSSAI|LIC\.?\s*NO|BATCH\s*NO|KEEP\s*(?:OUT|AWAY|IN\s*A\s*COOL)|FOR\s*EXTERNAL\s*USE|INGREDIENTS|DIRECTIONS|MADE\s*IN\s*INDIA|DERMATOLOGICALLY|TESTED\s*FORMULATION|FORMULATION|CLINICALLY\s*TESTED|PARABEN\s*FREE|SULPHATE\s*FREE|MINERAL\s*OIL\s*FREE|SILICONE\s*FREE|COLOUR\s*FREE|PETROLEUM\s*FREE|FDA\s*APPROVED|CRUELTY\s*FREE|S?TRENGTH(?:EN|S)?|CUTI?CLE|HAIR\s*SHAFT|OUTER[- ]?MOST|IMITAT(?:E|ING)|REPAIR(?:S|ING)?|RESTOR(?:E|ING)|HYDRAT(?:E|ION|ING)|MOISTUR(?:E|IZING)|FRIZZ|ENRICHED\s*WITH|PROVIDES\s*FRIZZ|TEXTURE\s*FOR|BEST\s*BEFORE|USE\s*(?:BY|BEFORE|WITHIN)|DATE\s*OF\s*MANUFACTUR)\b/i;
 
 const KNOWN_BRAND_OR_PRODUCT_HINTS =
   /\b(?:AMUL|MILK|PANEER|CURD|DAHI|BUTTER|GHEE|CHEESE|YOGURT|YOGHURT|MARMUM|MOTHER\s*DAIRY|NANDINI|AAVIN|MILKY\s*MIST|EPIGAMIA|BREAD|RUSK|PAV|CAKE|BISCUIT|COOKIE|OREO|GOOD\s*DAY|MILK\s*BIKIS|PARLE|BOURBON|MARIE|MILKMAID|COCA[- ]?COLA|PEPSI|SPRITE|7UP|THUMS\s*UP|FANTA|LIMCA|MAAZA|FROOTI|REAL|TROPICANA|PAPER\s*BOAT|APPY\s*FIZZ|SLICE|RED\s*BULL|STING|LAYS|BINGO|KURKURE|HALDIRAM|BIKAJI|DORITOS|PRINGLES|CADBURY|DAIRY\s*MILK|KITKAT|MUNCH|PERK|SNICKERS|FERRERO|MAGGI|YIPPEE|KISSAN|NUTELLA|HONEY|DABUR|EASTERN|EVEREST|MDH|MTR|TATA|AASHIRVAAD|FORTUNE|SAFFOLA|DAAWAT|INDIA\s*GATE|SERUM|SHAMPOO|CONDITIONER|LOTION|CREAM|FACE\s*WASH|SOAP|TOOTHPASTE|COLGATE|SENSODYNE|DOVE|PANTENE|NIVEA|HIMALAYA|DETTOL|SAVLON|VICKS|CROCIN|DOLO|MUSHROOM|CHICKEN|EGG|FISH|TOFU|SPROUTS|BATTER)\b/i;
@@ -79,17 +79,24 @@ export function guessNameFromText(raw = '') {
 
   const stripped = raw
     .split(/\r?\n/)
-    .filter((line) => !METADATA_NOISE_RE.test(line))
+    .filter((line) => {
+      const t = line.trim();
+      if (!t || /^[-–—•|:.,]/.test(t)) return false;
+      return !METADATA_NOISE_RE.test(t);
+    })
     .map((line) =>
       line
         .replace(/\b(?:M\.?\s*R\.?\s*P\.?|NRP|RS\.?|INR|PKD|PKG|MFD|MFG|EXP(?:IRY)?|EXD|USE\s*(?:BY|BEFORE)|BEST\s*BEFORE|BBD|B\.?\s*[NH]O\.?|BATCH|LOT|KEEP\s*REFRIGERATED)\b.*$/i, '')
         .replace(/\(.*$/, '')
         .replace(/\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\b/g, ' ')
         .replace(/\b\d{1,2}[./-]?20[2-3]\d\S*/g, ' ')
+        .replace(/\b20[2-3]\d\b/g, ' ')
         .replace(/\b(?=[a-zA-Z0-9]*\d)(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+\b/g, ' ')
         .replace(/\b[a-zA-Z]{1,2}\b/g, ' ')
         .replace(/\b(?:INSERT\s*STRAW|TEAR\s*HERE|OPEN\s*HERE|CUT\s*HERE|PULL\s*TAB|SHAKE\s*WELL)\b/gi, ' ')
         .replace(/[^a-zA-Z\s\-&]/g, ' ')
+        .replace(/(?:^|\s)[-–—&]+(?:\s|$)/g, ' ')
+        .replace(/^[\s\-–—&]+|[\s\-–—&]+$/g, '')
         .replace(/\s+/g, ' ')
         .trim()
     )
@@ -97,7 +104,7 @@ export function guessNameFromText(raw = '') {
       if (l.length < 4) return false;
       const words = l.split(/\s+/).filter(Boolean);
       if (words.some(isGarbledToken)) return false;
-      const realWords = words.filter((w) => w.length >= 3 && /[aeiou]/i.test(w));
+      const realWords = words.filter((w) => w.replace(/[^a-zA-Z]/g, '').length >= 3 && /[aeiou]/i.test(w));
       if (realWords.length === 0) return false;
       const letters = l.replace(/[^a-zA-Z]/g, '');
       const vowels = (letters.match(/[aeiou]/gi) || []).length;
@@ -114,8 +121,10 @@ export function guessNameFromText(raw = '') {
     return titleCase(trimmed);
   }
 
-  // 3) Require at least 2 clean words for unlabeled guesses to avoid single-word garbage like "Cyanmgntayel"
-  const multiWord = stripped.find((l) => l.split(/\s+/).length >= 2);
+  // 3) Require at least 2 real alpha words for unlabeled guesses to avoid fragments like "- Fisu" or "Cyanmgntayel"
+  const multiWord = stripped.find(
+    (l) => l.split(/\s+/).filter((w) => w.replace(/[^a-zA-Z]/g, '').length >= 3 && /[aeiou]/i.test(w)).length >= 2
+  );
   if (!multiWord) return '';
   const best = multiWord.length > 36 ? multiWord.slice(0, 36).trim() : multiWord;
   return titleCase(best);

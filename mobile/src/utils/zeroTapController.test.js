@@ -98,3 +98,48 @@ test('Base64 frame digest produces stable key for identical images and differs o
   assert.equal(computeBase64Digest(a), computeBase64Digest(a));
   assert.notEqual(computeBase64Digest(a), computeBase64Digest(b));
 });
+
+test('Multi-frame voting rejects 1-frame misread BRg02-2028 and locks 17/02/2028 on 2nd match', () => {
+  let clock = 2_000_000;
+  const ctrl = createZeroTapController({
+    requiredVotes: 2,
+    voteWindowMs: 6000,
+    allowRelativeFromToday: false,
+    nowFn: () => clock,
+  });
+
+  // 1st frame: blurry misread
+  const blurry = ctrl.processFrame({ ocrText: 'BRg02-2028 Fisu' });
+  assert.equal(blurry.accepted, false);
+  assert.equal(blurry.reason, 'confirming');
+  assert.equal(blurry.votes, 1);
+  assert.equal(blurry.required, 2);
+
+  // 2nd frame: clean read (1st vote for 17/02/2028)
+  clock += 750;
+  const good1 = ctrl.processFrame({ ocrText: 'EXP:17/02/2028 F18U' });
+  assert.equal(good1.accepted, false);
+  assert.equal(good1.reason, 'confirming');
+  assert.equal(good1.votes, 1);
+  assert.equal(good1.candidate.expiryDate, '2028-02-17');
+
+  // 3rd frame: same clean read (2nd vote -> accepted!)
+  clock += 750;
+  const good2 = ctrl.processFrame({ ocrText: 'EXP:17/02/2028 F18U' });
+  assert.equal(good2.accepted, true);
+  assert.equal(good2.item.expiryDate, '2028-02-17');
+  assert.equal(good2.item.name, 'Scanned Product');
+});
+
+test('Blocks relative-from-today auto-save when MFD is missing', () => {
+  const ctrl = createZeroTapController({
+    requiredVotes: 2,
+    allowRelativeFromToday: false,
+  });
+
+  const res = ctrl.processFrame({
+    ocrText: 'Trength The Hair Cutcle\nBest before 36 months from manufacture\nMRP Rs 509',
+  });
+  assert.equal(res.accepted, false);
+  assert.equal(res.reason, 'needs_mfd');
+});

@@ -16,14 +16,23 @@ import {
  */
 export function createZeroTapController({
   cooldownMs = 12000,
+  requiredVotes = 1,
+  voteWindowMs = 6000,
+  allowRelativeFromToday = true,
   nowFn = () => Date.now(),
 } = {}) {
   const recentKeys = new Map(); // fingerprint -> lastCapturedMs
+  const pendingVotes = new Map(); // voteKey -> { count, lastSeenMs }
 
   function pruneExpired(now) {
     for (const [k, ts] of recentKeys.entries()) {
       if (now - ts >= cooldownMs) {
         recentKeys.delete(k);
+      }
+    }
+    for (const [k, entry] of pendingVotes.entries()) {
+      if (now - entry.lastSeenMs >= voteWindowMs) {
+        pendingVotes.delete(k);
       }
     }
   }
@@ -45,15 +54,24 @@ export function createZeroTapController({
     return keys;
   }
 
+  function buildVoteKey({ barcode = '', mfdDate = '', expiryDate = '' }) {
+    if (mfdDate && expiryDate) return `v:${mfdDate}|${expiryDate}`;
+    if (expiryDate) return `v:exp:${expiryDate}`;
+    if (mfdDate) return `v:mfd:${mfdDate}`;
+    if (barcode) return `v:code:${barcode}`;
+    return '';
+  }
+
   /**
    * Process a live camera detection event (OCR text and optional barcode/product metadata).
-   * Returns { accepted: false, reason } if skipped (duplicate / insufficient data),
+   * Returns { accepted: false, reason } if skipped (duplicate / insufficient data / confirming / needs_mfd),
    * or { accepted: true, item, speechCue, reminderAt, banner } if captured.
    */
   function processFrame({
     barcode = '',
     productMeta = null,
     ocrText = '',
+    bypassVoting = false,
   } = {}) {
     const now = nowFn();
     pruneExpired(now);
@@ -68,6 +86,16 @@ export function createZeroTapController({
       return { accepted: false, reason: 'no_signal' };
     }
 
+    // Block inventing a fake expiry date from today when MFD wasn't actually read
+    if (!allowRelativeFromToday && !cleanCode && parsed.rule === 'relative-from-today') {
+      return {
+        accepted: false,
+        reason: 'needs_mfd',
+        rule: parsed.rule,
+        matchedSnippet: parsed.matchedSnippet || '',
+      };
+    }
+
     const displayName = guessedName || (cleanCode ? `Item #${cleanCode.slice(-6)}` : 'Scanned Product');
     const fps = buildFingerprints({
       barcode: cleanCode,
@@ -79,6 +107,34 @@ export function createZeroTapController({
     const hit = fps.find((k) => recentKeys.has(k));
     if (hit) {
       return { accepted: false, reason: 'cooldown', fingerprint: hit };
+    }
+
+    // Multi-frame voting: require consecutive matching date reads before auto-saving
+    if (requiredVotes > 1 && !bypassVoting) {
+      const voteKey = buildVoteKey({
+        barcode: cleanCode,
+        mfdDate: parsed.mfdDate,
+        expiryDate: parsed.isoDate,
+      });
+      if (voteKey) {
+        const prev = pendingVotes.get(voteKey);
+        const count = prev ? prev.count + 1 : 1;
+        pendingVotes.set(voteKey, { count, lastSeenMs: now });
+        if (count < requiredVotes) {
+          return {
+            accepted: false,
+            reason: 'confirming',
+            votes: count,
+            required: requiredVotes,
+            candidate: {
+              name: displayName,
+              mfdDate: parsed.mfdDate || '',
+              expiryDate: parsed.isoDate || '',
+            },
+          };
+        }
+        pendingVotes.clear();
+      }
     }
 
     for (const k of fps) {
@@ -127,6 +183,7 @@ export function createZeroTapController({
 
   function reset() {
     recentKeys.clear();
+    pendingVotes.clear();
   }
 
   return { processFrame, reset, activeCooldownCount: () => recentKeys.size };

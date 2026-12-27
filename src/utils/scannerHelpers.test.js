@@ -37,6 +37,17 @@ test('Extracts MRP 599 from Indian 599/- notation and ignores 3.99/ML', () => {
   assert.equal(extractPriceFromOCR(raw), 599);
 });
 
+test('Rejects cosmetic marketing fragments like Trength The Hair Cutcle', () => {
+  assert.equal(guessNameFromText('Trength The Hair Cutcle\nBest before 36 months'), '');
+  assert.equal(guessNameFromText('Enriched With Keratin\nProvides Frizz Control'), '');
+});
+
+test('Rejects leading-punctuation and batch-date fragments like - Fisu and BRg02-2028 Fisu', () => {
+  assert.equal(guessNameFromText('- Fisu'), '');
+  assert.equal(guessNameFromText('BRg02-2028 Fisu'), '');
+  assert.equal(guessNameFromText('2028 - Fisu'), '');
+});
+
 test('Returns null when no price is present instead of inventing fake ₹65', () => {
   assert.equal(extractPriceFromOCR('PKD 26/12/2026 USE BY 29/12/2026'), null);
 });
