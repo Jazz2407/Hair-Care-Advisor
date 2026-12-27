@@ -1,5 +1,5 @@
 import {
-  formatShortDate,
+  formatFriendlyDate,
   parseExpiryFromOCR,
 } from './dateParser.js';
 import {
@@ -9,12 +9,13 @@ import {
 
 /**
  * Pure Zero-Tap Live Checkout Controller for continuous camera scanning.
- * Handles cooldown/deduplication so holding the same product (e.g. Paneer)
- * never double-adds, fuses barcode/QR metadata with live ML Kit OCR text,
- * builds spoken audio cues, and calculates 2-day expiry reminder schedules.
+ * Handles cooldown/deduplication so holding the same product (even if the OCR
+ * reads a slightly different line of the label) never double-saves, fuses
+ * metadata with live OCR text, builds spoken audio cues with FULL year,
+ * and calculates 2-day expiry reminder schedules.
  */
 export function createZeroTapController({
-  cooldownMs = 4000,
+  cooldownMs = 12000,
   nowFn = () => Date.now(),
 } = {}) {
   const recentKeys = new Map(); // fingerprint -> lastCapturedMs
@@ -27,15 +28,25 @@ export function createZeroTapController({
     }
   }
 
-  function buildFingerprint({ barcode = '', name = '', mfdDate = '', expiryDate = '' }) {
+  function buildFingerprints({ barcode = '', name = '', mfdDate = '', expiryDate = '' }) {
+    const keys = [];
     const cleanCode = String(barcode || '').trim();
-    if (cleanCode) return `code:${cleanCode}`;
-    const cleanName = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
-    return `item:${cleanName}|${mfdDate || ''}|${expiryDate || ''}`;
+    if (cleanCode) keys.push(`code:${cleanCode}`);
+    // Strong date-pair dedupe: catches "Hair Serum" and "Wice Gloss Hair Serum" with the same MFD+EXP
+    if (mfdDate && expiryDate) {
+      keys.push(`pair:${mfdDate}|${expiryDate}`);
+    } else if (mfdDate) {
+      const cleanName = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      keys.push(`mfd:${cleanName}|${mfdDate}`);
+    } else if (expiryDate) {
+      const cleanName = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      keys.push(`exp:${cleanName}|${expiryDate}`);
+    }
+    return keys;
   }
 
   /**
-   * Process a live camera detection event (barcode/QR and/or OCR text from Google ML Kit / Apple Vision).
+   * Process a live camera detection event (OCR text and optional barcode/product metadata).
    * Returns { accepted: false, reason } if skipped (duplicate / insufficient data),
    * or { accepted: true, item, speechCue, reminderAt, banner } if captured.
    */
@@ -58,18 +69,21 @@ export function createZeroTapController({
     }
 
     const displayName = guessedName || (cleanCode ? `Item #${cleanCode.slice(-6)}` : 'Scanned Product');
-    const fp = buildFingerprint({
+    const fps = buildFingerprints({
       barcode: cleanCode,
       name: displayName,
       mfdDate: parsed.mfdDate,
       expiryDate: parsed.isoDate,
     });
 
-    if (recentKeys.has(fp)) {
-      return { accepted: false, reason: 'cooldown', fingerprint: fp };
+    const hit = fps.find((k) => recentKeys.has(k));
+    if (hit) {
+      return { accepted: false, reason: 'cooldown', fingerprint: hit };
     }
 
-    recentKeys.set(fp, now);
+    for (const k of fps) {
+      recentKeys.set(k, now);
+    }
 
     const item = {
       id: `mob-${now}-${Math.random().toString(36).slice(2, 6)}`,
@@ -79,20 +93,28 @@ export function createZeroTapController({
       expiryDate: parsed.isoDate || '',
       confidence: parsed.confidence,
       rule: parsed.rule,
+      source: parsed.source || '',
       price: price ?? null,
       zone: inferMobileZone(displayName, ocrText),
+      rawText: String(ocrText || '').trim().slice(0, 600),
       capturedAt: new Date(now).toISOString(),
     };
 
-    const speechCue = item.expiryDate
-      ? `${item.name} added, expires ${formatShortDate(item.expiryDate)}`
-      : item.mfdDate
-        ? `${item.name} added. MFD ${formatShortDate(item.mfdDate)} found. Please confirm expiry.`
-        : `${item.name} captured.`;
+    const speechCue =
+      item.mfdDate && item.expiryDate
+        ? `${item.name} saved. Manufactured ${formatFriendlyDate(item.mfdDate)}. Expires ${formatFriendlyDate(item.expiryDate)}.`
+        : item.expiryDate
+          ? `${item.name} saved. Expires ${formatFriendlyDate(item.expiryDate)}.`
+          : item.mfdDate
+            ? `${item.name} saved. MFD ${formatFriendlyDate(item.mfdDate)}. Please confirm expiry.`
+            : `${item.name} captured.`;
 
-    const banner = item.expiryDate
-      ? `Captured ${item.name} • Exp ${formatShortDate(item.expiryDate)} — show next item!`
-      : `Captured ${item.name} — verify expiry date`;
+    const banner =
+      item.mfdDate && item.expiryDate
+        ? `Saved ${item.name} • MFD ${formatFriendlyDate(item.mfdDate)} • Exp ${formatFriendlyDate(item.expiryDate)}`
+        : item.expiryDate
+          ? `Saved ${item.name} • Exp ${formatFriendlyDate(item.expiryDate)}`
+          : `Saved ${item.name} • Tap to confirm expiry`;
 
     return {
       accepted: true,
@@ -130,4 +152,22 @@ export function computeReminderTimestamp(expiryIso, nowMs = Date.now()) {
   if (Number.isNaN(dt.getTime())) return null;
   dt.setDate(dt.getDate() - 2);
   return dt.getTime() > nowMs ? dt.toISOString() : null;
+}
+
+/**
+ * Lightweight frame digest from a base64 JPEG string so the mobile scanner
+ * skips calling OCR when the exact same static frame hasn't changed.
+ */
+export function computeBase64Digest(b64 = '') {
+  if (!b64 || b64.length < 200) return '';
+  const len = b64.length;
+  // Sample 12 evenly spaced slices across the middle of the JPEG payload
+  let out = `${Math.round(len / 512)}:`;
+  const start = Math.floor(len * 0.2);
+  const end = Math.floor(len * 0.85);
+  const step = Math.max(1, Math.floor((end - start) / 12));
+  for (let pos = start; pos < end; pos += step) {
+    out += b64.slice(pos, pos + 4);
+  }
+  return out;
 }
