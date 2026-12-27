@@ -300,6 +300,9 @@ export default function ScannerView({
       setDemoAutoRun(false);
     }
     setMode(nextMode);
+    if (nextMode === 'camera' && !cameraActive) {
+      startCamera(cameraFacing);
+    }
   };
 
   // Process any captured canvas or image URL through barcode detection + OCR + date parser
@@ -1020,7 +1023,10 @@ export default function ScannerView({
                     playsInline
                     muted
                     autoPlay
-                    style={{ display: cameraActive ? 'block' : 'none' }}
+                    style={{
+                      display: cameraActive ? 'block' : 'none',
+                      transform: cameraFacing === 'user' ? 'scaleX(-1)' : 'none',
+                    }}
                   />
 
                   <div className="viewport-overlay-top">
@@ -1123,10 +1129,53 @@ export default function ScannerView({
                           </div>
                         </div>
                       )}
+                      <div
+                        style={{
+                          display: 'inline-flex',
+                          gap: 6,
+                          padding: 4,
+                          borderRadius: 999,
+                          background: 'rgba(255,255,255,0.1)',
+                          border: '1px solid rgba(255,255,255,0.18)',
+                        }}
+                        role="group"
+                        aria-label="Choose camera lens"
+                      >
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${cameraFacing === 'environment' ? 'btn-primary' : ''}`}
+                          style={
+                            cameraFacing === 'environment'
+                              ? { borderRadius: 999, minHeight: 30, padding: '4px 12px', fontSize: '0.78rem' }
+                              : { borderRadius: 999, minHeight: 30, padding: '4px 12px', fontSize: '0.78rem', color: '#e2e8f0' }
+                          }
+                          onClick={() => {
+                            setCameraFacing('environment');
+                            if (cameraActive) startCamera('environment');
+                          }}
+                        >
+                          Back Camera
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${cameraFacing === 'user' ? 'btn-primary' : ''}`}
+                          style={
+                            cameraFacing === 'user'
+                              ? { borderRadius: 999, minHeight: 30, padding: '4px 12px', fontSize: '0.78rem' }
+                              : { borderRadius: 999, minHeight: 30, padding: '4px 12px', fontSize: '0.78rem', color: '#e2e8f0' }
+                          }
+                          onClick={() => {
+                            setCameraFacing('user');
+                            if (cameraActive) startCamera('user');
+                          }}
+                        >
+                          Front Camera
+                        </button>
+                      </div>
                       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
-                        <button id="btn-start-camera" className="btn btn-primary" onClick={() => startCamera()}>
+                        <button id="btn-start-camera" className="btn btn-primary" onClick={() => startCamera(cameraFacing)}>
                           <Camera size={16} />
-                          {cameraError ? 'Retry Live Camera' : 'Start Live Camera'}
+                          {cameraError ? `Retry ${cameraFacing === 'user' ? 'Front' : 'Back'} Camera` : `Start ${cameraFacing === 'user' ? 'Front' : 'Back'} Camera`}
                         </button>
                         <button className="btn btn-secondary" onClick={() => setMode('upload')}>
                           <Upload size={16} />
@@ -1165,9 +1214,10 @@ export default function ScannerView({
                             setCameraFacing(next);
                             startCamera(next);
                           }}
-                          title="Switch camera lens"
+                          title={`Switch to ${cameraFacing === 'environment' ? 'Front' : 'Back'} camera`}
                         >
                           <SwitchCamera size={16} />
+                          {cameraFacing === 'environment' ? 'Front' : 'Back'}
                         </button>
                         <button className="btn btn-secondary" onClick={stopCamera}>
                           <Square size={14} />
