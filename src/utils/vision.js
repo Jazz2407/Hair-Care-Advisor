@@ -417,6 +417,67 @@ export async function extractTextWithOCR(imageSrc, onProgress) {
 }
 
 /**
+ * Warm up PP-OCRv5 mobile ONNX session so the first counter scan doesn't pay cold-start latency.
+ */
+export async function preloadFastOCR() {
+  if (typeof document === 'undefined') return false;
+  try {
+    await getPaddleService();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast-path OCR for Continuous Counter Mode: runs a single natural-orientation PP-OCRv5 pass
+ * on a tight ROI crop (~640-768px) with at most one 2x zoom crop if date digits appear without
+ * a high-confidence expiry match. Avoids multi-angle V4/tilt sweeps so the user can move on quickly.
+ */
+export async function extractTextFastROI(canvasOrSrc, onProgress) {
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  onProgress?.({ progress: 35, status: 'Fast ROI scan (PP-OCRv5)...' });
+  const service = await getPaddleService();
+
+  const srcCanvas =
+    typeof HTMLCanvasElement !== 'undefined' && canvasOrSrc instanceof HTMLCanvasElement
+      ? canvasOrSrc
+      : imageToRotatedCanvas(await loadImageElement(canvasOrSrc), 0, 768);
+
+  const res = await service.recognize(srcCanvas, { flatten: true });
+  let bestText = (res?.text || '').trim();
+  let bestScored = scoreOCR(bestText);
+  let engine = 'PP-OCRv5 Fast ROI';
+
+  // At most ONE 2x zoom crop if the ROI clearly contains date-like digits but hasn't locked high confidence
+  if (bestScored.parsed.confidence !== 'high' && bestScored.score >= 3 && Array.isArray(res?.results)) {
+    const zoomCanvas = buildAutoZoomCrop(srcCanvas, res.results, 2.0);
+    if (zoomCanvas) {
+      onProgress?.({ progress: 72, status: 'Quick 2× zoom on stamp...' });
+      const zRes = await service.recognize(zoomCanvas, { flatten: true });
+      const zTxt = (zRes?.text || '').trim();
+      if (zTxt) {
+        const zScored = scoreOCR(zTxt);
+        if (zScored.score > bestScored.score) {
+          bestText = zTxt;
+          bestScored = zScored;
+          engine = 'PP-OCRv5 Fast ROI (2×)';
+        }
+      }
+    }
+  }
+
+  const ms = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+  return {
+    text: bestText,
+    parsed: bestScored.parsed,
+    score: bestScored.score,
+    engine,
+    ms,
+  };
+}
+
+/**
  * High-accuracy Deep Scan using open-source PP-OCRv5 EN Server ONNX (~165 MB, cached once in browser, ₹0/scan).
  * Used on-demand when the fast mobile models cannot lock a noisy dot-matrix stamp (e.g. fused Tetra Pak strips).
  */

@@ -92,9 +92,16 @@ export default function App() {
       if (!silent) {
         notify(`Added ${created.name} to ${created.zone}`, 'success');
       }
+      return created.id;
     },
     [notify]
   );
+
+  const handleUpdateItem = useCallback((id, patch) => {
+    if (!id || !patch) return;
+    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+    setRecentTape((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  }, []);
 
   const handleUndoLast = useCallback(() => {
     if (recentTape.length === 0) return;
@@ -441,6 +448,7 @@ export default function App() {
             barcodeCache={barcodeCache}
             onSaveBarcodeMemory={handleSaveBarcodeMemory}
             onAddItem={handleAddItem}
+            onUpdateItem={handleUpdateItem}
             onUndoLast={handleUndoLast}
             recentTape={recentTape}
             notify={notify}

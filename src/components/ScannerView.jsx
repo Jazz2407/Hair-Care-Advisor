@@ -38,6 +38,7 @@ import {
 import { playCheckoutBeep, speakCue } from '../utils/audio';
 import {
   detectBarcodeFromElement,
+  extractTextFastROI,
   extractTextWithGLMServer,
   extractTextWithOCR,
   extractTextWithServerOCR,
@@ -46,8 +47,16 @@ import {
   inferEmoji,
   inferZone,
   lookupProductByBarcode,
+  preloadFastOCR,
   rotateImageDataUrl,
 } from '../utils/vision';
+import {
+  DEFAULT_COUNTER_ROI,
+  computeFrameMotion,
+  computeSharpnessScore,
+  cropVideoRoiToCanvas,
+  sampleFrameSignature,
+} from '../utils/frameGate';
 
 const EMPTY_DRAFT = {
   name: '',
@@ -74,6 +83,7 @@ export default function ScannerView({
   barcodeCache,
   onSaveBarcodeMemory,
   onAddItem,
+  onUpdateItem,
   onUndoLast,
   recentTape,
   notify,
@@ -88,6 +98,22 @@ export default function ScannerView({
   const [cameraFacing, setCameraFacing] = useState('environment');
   const [autoCapture, setAutoCapture] = useState(false);
   const [flash, setFlash] = useState(false);
+  const [counterStatus, setCounterStatus] = useState('idle'); // 'idle' | 'ready' | 'motion' | 'blur' | 'barcode' | 'ocr' | 'queued'
+  const [counterLastMs, setCounterLastMs] = useState(null);
+  const [asyncQueueCount, setAsyncQueueCount] = useState(0);
+
+  // Refs for low-latency frame-gating loop & non-blocking async queue
+  const counterPrevSigRef = useRef(null);
+  const counterStableSinceRef = useRef(0);
+  const counterSawMotionRef = useRef(true);
+  const counterLastBarcodeRef = useRef({ code: '', ts: 0 });
+  const counterBusyRef = useRef(false);
+  const asyncQueueRef = useRef([]);
+  const asyncWorkerRunningRef = useRef(false);
+  const counterDepsRef = useRef({ audioEnabled, barcodeCache, onAddItem, onUpdateItem, notify });
+  useEffect(() => {
+    counterDepsRef.current = { audioEnabled, barcodeCache, onAddItem, onUpdateItem, notify };
+  }, [audioEnabled, barcodeCache, onAddItem, onUpdateItem, notify]);
 
   // Captured / uploaded image & OCR state
   const [capturedImageUrl, setCapturedImageUrl] = useState('');
@@ -424,14 +450,312 @@ export default function ScannerView({
     await analyzeImageSource(dataUrl, canvas);
   }, [cameraActive, isScanningImage, analyzeImageSource]);
 
-  // Hands-free auto-capture interval when toggled on
+  // Non-blocking FIFO background worker: resolves items marked `verifying: true`
+  // using full multi-angle PP-OCRv5/v4 (+ GLM-OCR if configured) without blocking the next scan.
+  const drainAsyncQueue = useCallback(async () => {
+    if (asyncWorkerRunningRef.current) return;
+    asyncWorkerRunningRef.current = true;
+    try {
+      while (asyncQueueRef.current.length > 0) {
+        const job = asyncQueueRef.current.shift();
+        setAsyncQueueCount(asyncQueueRef.current.length + 1);
+        const { audioEnabled: aOn, onUpdateItem: updateFn, notify: toast } = counterDepsRef.current;
+
+        let ocrText = '';
+        let parsed = { isoDate: '', confidence: 'low', mfdDate: '' };
+        let engine = '';
+
+        try {
+          const fullRes = await extractTextWithOCR(job.fullDataUrl);
+          ocrText = typeof fullRes === 'string' ? fullRes : fullRes?.text || '';
+          engine = typeof fullRes === 'string' ? 'OCR' : fullRes?.engine || 'PP-OCRv5 ONNX';
+          parsed = parseExpiryFromOCR(ocrText);
+        } catch {
+          // Continue to GLM-OCR fallback if configured
+        }
+
+        const expDaysAway = parsed.isoDate
+          ? Math.round((new Date(`${parsed.isoDate}T00:00:00`).getTime() - Date.now()) / 86400000)
+          : null;
+        const isSuspicious =
+          (expDaysAway !== null && expDaysAway > 1465) ||
+          (parsed.isoDate && parsed.mfdDate && parsed.isoDate <= parsed.mfdDate) ||
+          (!parsed.mfdDate && /\b(?:mfd|mfg|pkd|pkg|prod\.?\s*date|p\s*:)/i.test(ocrText));
+
+        if ((!parsed.isoDate || parsed.confidence === 'low' || isSuspicious) && getGlmOcrEndpoint()) {
+          try {
+            const glmRes = await extractTextWithGLMServer(job.fullDataUrl);
+            if (glmRes?.text) {
+              const glmParsed = parseExpiryFromOCR(glmRes.text);
+              if (glmParsed.isoDate && glmParsed.confidence !== 'low') {
+                ocrText = glmRes.text;
+                parsed = glmParsed;
+                engine = glmRes.engine;
+              }
+            }
+          } catch {
+            // Keep best on-device parse
+          }
+        }
+
+        const patch = { verifying: false };
+        if (parsed.isoDate) {
+          patch.expiryDate = parsed.isoDate;
+          playCheckoutBeep('date', aOn);
+        }
+        if (job.needsName) {
+          const guessed = guessNameFromText(ocrText);
+          if (guessed) {
+            patch.name = guessed;
+            patch.emoji = inferEmoji(guessed);
+            patch.category = inferCategory(ocrText || guessed);
+            patch.zone = inferZone(ocrText || guessed);
+          }
+        }
+        const extractedPrice = extractPriceFromOCR(ocrText);
+        if (job.needsPrice && extractedPrice) {
+          patch.price = extractedPrice;
+        }
+
+        updateFn?.(job.id, patch);
+        if (parsed.isoDate) {
+          toast?.(`Verified expiry: ${formatShortDate(parsed.isoDate)}${engine ? ` (${engine})` : ''}`, 'success');
+        } else {
+          toast?.(`Could not lock date automatically — tap item to edit`, 'warn');
+        }
+      }
+    } finally {
+      asyncWorkerRunningRef.current = false;
+      setAsyncQueueCount(0);
+    }
+  }, []);
+
+  // Sub-second Continuous Counter Mode:
+  // 1) Barcode-first detection on every tick (Beep #1 + instant tape entry)
+  // 2) Frame motion/stability gate + Laplacian blur skip
+  // 3) Tight center ROI crop (~768px) -> fast single-pass PP-OCRv5
+  // 4) Non-blocking async queue for hard/low-confidence stamps
   useEffect(() => {
-    if (!autoCapture || !cameraActive || mode !== 'camera' || isScanningImage) return;
+    if (!autoCapture || !cameraActive || mode !== 'camera') {
+      setCounterStatus('idle');
+      return undefined;
+    }
+
+    counterPrevSigRef.current = null;
+    counterStableSinceRef.current = 0;
+    counterSawMotionRef.current = true;
+    setCounterStatus('ready');
+    preloadFastOCR();
+
+    const captureFullSnapshot = (video) => {
+      const c = document.createElement('canvas');
+      c.width = video.videoWidth || 960;
+      c.height = video.videoHeight || 540;
+      c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+      return c.toDataURL('image/jpeg', 0.85);
+    };
+
+    const tick = async () => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || counterBusyRef.current) return;
+
+      const sig = sampleFrameSignature(video);
+      if (!sig) return;
+      const motion = computeFrameMotion(counterPrevSigRef.current, sig);
+      counterPrevSigRef.current = sig;
+
+      const now = Date.now();
+      const { audioEnabled: aOn, barcodeCache: cache, onAddItem: addFn, onUpdateItem: updateFn } = counterDepsRef.current;
+
+      // Layer 1: Barcode-first (instant supermarket beep + optimistic add)
+      try {
+        const code = await detectBarcodeFromElement(video);
+        const last = counterLastBarcodeRef.current;
+        if (code && (code !== last.code || now - last.ts > 5000)) {
+          counterBusyRef.current = true;
+          counterLastBarcodeRef.current = { code, ts: now };
+          counterSawMotionRef.current = false;
+          setCounterStatus('barcode');
+          setFlash(true);
+          setTimeout(() => setFlash(false), 260);
+          playCheckoutBeep('barcode', aOn);
+
+          const meta = await lookupProductByBarcode(code, cache);
+          if (meta?.name) speakCue(meta.name, aOn);
+
+          const fullDataUrl = captureFullSnapshot(video);
+          const itemId = addFn(
+            {
+              name: meta?.name || `Barcode #${code.slice(-6)}`,
+              brand: meta?.brand || 'Scanned Item',
+              category: meta?.category || 'Pantry',
+              zone: meta?.zone || 'Pantry',
+              emoji: meta?.emoji || '📦',
+              qty: 1,
+              unit: '1 pack',
+              expiryDate: addDaysToISO('', 5),
+              opened: false,
+              openedDays: meta?.openedDays || 3,
+              price: meta?.price || 60,
+              barcode: code,
+              key: matchIngredientKey(meta?.name || ''),
+              storageTip: meta?.storageTip || 'Verifying expiry date in background...',
+              verifying: true,
+            },
+            true
+          );
+
+          // Try fast ROI OCR immediately; if low-confidence, queue full frame and release camera for next item
+          const roiCanvas = cropVideoRoiToCanvas(video, DEFAULT_COUNTER_ROI, 768);
+          let resolvedFast = false;
+          if (roiCanvas) {
+            try {
+              setCounterStatus('ocr');
+              const fast = await extractTextFastROI(roiCanvas);
+              setCounterLastMs(fast.ms);
+              if (fast.parsed.isoDate && fast.parsed.confidence !== 'low') {
+                updateFn?.(itemId, { expiryDate: fast.parsed.isoDate, verifying: false });
+                playCheckoutBeep('date', aOn);
+                speakCue(`Expires ${formatShortDate(fast.parsed.isoDate)}`, aOn);
+                resolvedFast = true;
+              }
+            } catch {
+              // Fall through to async queue
+            }
+          }
+          if (!resolvedFast) {
+            setCounterStatus('queued');
+            asyncQueueRef.current.push({
+              id: itemId,
+              fullDataUrl,
+              needsName: !meta?.name,
+              needsPrice: !meta?.price,
+            });
+            setAsyncQueueCount(asyncQueueRef.current.length);
+            drainAsyncQueue();
+          }
+          counterBusyRef.current = false;
+          return;
+        }
+      } catch {
+        // Continue to motion/ROI gating
+      }
+
+      // Layer 2: Frame motion / stability gate (only run OCR after a new item settles)
+      if (motion > 0.045) {
+        counterSawMotionRef.current = true;
+        counterStableSinceRef.current = 0;
+        setCounterStatus('motion');
+        return;
+      }
+
+      if (!counterSawMotionRef.current) {
+        setCounterStatus('ready');
+        return;
+      }
+
+      if (counterStableSinceRef.current === 0) {
+        counterStableSinceRef.current = now;
+        return;
+      }
+      if (now - counterStableSinceRef.current < 180) return;
+
+      const roiCanvas = cropVideoRoiToCanvas(video, DEFAULT_COUNTER_ROI, 768);
+      if (!roiCanvas) return;
+
+      // Blur / sharpness gate: skip motion-blurred frames automatically
+      const sharpness = computeSharpnessScore(roiCanvas);
+      if (sharpness < 45) {
+        setCounterStatus('blur');
+        return;
+      }
+
+      // Layer 3: Tight-ROI fast OCR
+      counterBusyRef.current = true;
+      counterSawMotionRef.current = false;
+      setCounterStatus('ocr');
+
+      try {
+        const fast = await extractTextFastROI(roiCanvas);
+        setCounterLastMs(fast.ms);
+        const guessedName = guessNameFromText(fast.text);
+        const extractedPrice = extractPriceFromOCR(fast.text);
+
+        if (fast.parsed.isoDate && fast.parsed.confidence !== 'low') {
+          setFlash(true);
+          setTimeout(() => setFlash(false), 260);
+          playCheckoutBeep('date', aOn);
+          const name = guessedName || 'Scanned Item';
+          speakCue(`${name}, expires ${formatShortDate(fast.parsed.isoDate)}`, aOn);
+          addFn(
+            {
+              name,
+              brand: 'Counter Scan',
+              category: inferCategory(fast.text || name),
+              zone: inferZone(fast.text || name),
+              emoji: inferEmoji(fast.text || name),
+              qty: 1,
+              unit: '1 pack',
+              expiryDate: fast.parsed.isoDate,
+              opened: false,
+              openedDays: 3,
+              price: extractedPrice || 60,
+              barcode: '',
+              key: matchIngredientKey(name),
+              storageTip: `Auto-locked via ${fast.engine} (${fast.ms} ms).`,
+              verifying: false,
+            },
+            true
+          );
+        } else if (fast.score >= 3 || (fast.text && fast.text.length >= 6)) {
+          // Layer 4: Push optimistic row immediately so user can grab Item #2 right away
+          setFlash(true);
+          setTimeout(() => setFlash(false), 220);
+          playCheckoutBeep('barcode', aOn);
+          const fullDataUrl = captureFullSnapshot(video);
+          const name = guessedName || 'Scanned Item';
+          const itemId = addFn(
+            {
+              name,
+              brand: 'Counter Scan',
+              category: inferCategory(fast.text || name),
+              zone: inferZone(fast.text || name),
+              emoji: inferEmoji(fast.text || name),
+              qty: 1,
+              unit: '1 pack',
+              expiryDate: fast.parsed.isoDate || addDaysToISO('', 5),
+              opened: false,
+              openedDays: 3,
+              price: extractedPrice || 60,
+              barcode: '',
+              key: matchIngredientKey(name),
+              storageTip: 'Verifying expiry date in background...',
+              verifying: true,
+            },
+            true
+          );
+          setCounterStatus('queued');
+          asyncQueueRef.current.push({
+            id: itemId,
+            fullDataUrl,
+            needsName: !guessedName,
+            needsPrice: !extractedPrice,
+          });
+          setAsyncQueueCount(asyncQueueRef.current.length);
+          drainAsyncQueue();
+        }
+      } catch {
+        // Stay responsive on transient inference error
+      } finally {
+        counterBusyRef.current = false;
+      }
+    };
+
     const timer = setInterval(() => {
-      handleCameraCapture();
-    }, 4500);
+      void tick();
+    }, 220);
     return () => clearInterval(timer);
-  }, [autoCapture, cameraActive, mode, isScanningImage, handleCameraCapture]);
+  }, [autoCapture, cameraActive, mode, drainAsyncQueue]);
 
   // Handle uploaded or mobile-captured image file
   const handleImageFile = async (file) => {
@@ -704,13 +1028,29 @@ export default function ScannerView({
                       <span className={`hud-dot ${cameraActive ? (autoCapture ? 'amber' : '') : 'idle'}`} />
                       {cameraActive
                         ? autoCapture
-                          ? 'Hands-free auto-capture ON'
+                          ? counterStatus === 'motion'
+                            ? 'Counter Mode • Stabilizing item...'
+                            : counterStatus === 'blur'
+                              ? 'Counter Mode • Hold steady (blur skipped)'
+                              : counterStatus === 'barcode'
+                                ? 'Counter Mode • Barcode locked!'
+                                : counterStatus === 'ocr'
+                                  ? 'Counter Mode • Fast ROI scan...'
+                                  : counterStatus === 'queued'
+                                    ? 'Counter Mode • Queued — next item ready'
+                                    : 'Counter Mode • Ready for next item'
                           : 'Camera live — ready to capture'
                         : 'Camera paused'}
                     </div>
                     {cameraActive && (
                       <div className="hud-tag mono">
-                        {cameraFacing === 'environment' ? 'REAR CAM' : 'FRONT CAM'}
+                        {autoCapture && asyncQueueCount > 0
+                          ? `BG QUEUE: ${asyncQueueCount}`
+                          : autoCapture && counterLastMs != null
+                            ? `${counterLastMs} ms`
+                            : cameraFacing === 'environment'
+                              ? 'REAR CAM'
+                              : 'FRONT CAM'}
                       </div>
                     )}
                   </div>
@@ -1494,10 +1834,16 @@ export default function ScannerView({
                         {item.name}
                       </div>
                       <div style={{ fontSize: '0.74rem', color: 'var(--ink-muted)' }}>
-                        {item.zone} • Exp {formatShortDate(item.expiryDate)}
+                        {item.verifying
+                          ? `${item.zone} • Verifying date…`
+                          : `${item.zone} • Exp ${formatShortDate(item.expiryDate)}`}
                       </div>
                     </div>
-                    <span className={`status-pill ${tier.key}`}>{tier.days <= 0 ? 'Now' : `${tier.days}d`}</span>
+                    {item.verifying ? (
+                      <span className="status-pill soon">Verifying…</span>
+                    ) : (
+                      <span className={`status-pill ${tier.key}`}>{tier.days <= 0 ? 'Now' : `${tier.days}d`}</span>
+                    )}
                   </div>
                 );
               })}
