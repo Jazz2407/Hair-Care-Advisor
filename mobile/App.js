@@ -16,7 +16,7 @@ import { StatusBar } from 'expo-status-bar';
 import {
   formatShortDate,
   getFreshnessTier,
-} from '../src/utils/dateParser.js';
+} from './src/utils/dateParser.js';
 import { createZeroTapController } from './src/utils/zeroTapController.js';
 
 const STORAGE_KEY = 'freshbeep_mobile_inventory_v1';

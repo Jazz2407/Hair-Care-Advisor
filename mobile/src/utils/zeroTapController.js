@@ -1,11 +1,11 @@
 import {
   formatShortDate,
   parseExpiryFromOCR,
-} from '../../../src/utils/dateParser.js';
+} from './dateParser.js';
 import {
   extractPriceFromOCR,
   guessNameFromText,
-} from '../../../src/utils/scannerHelpers.js';
+} from './scannerHelpers.js';
 
 /**
  * Pure Zero-Tap Live Checkout Controller for continuous camera scanning.
