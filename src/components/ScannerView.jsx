@@ -200,17 +200,62 @@ export default function ScannerView({
         return;
       }
 
-      // Stop any existing tracks directly without resetting React state mid-gesture
+      // Release any existing tracks and clear video surface before opening a different lens
+      // (Android Chrome Camera2 HAL often needs ~150ms after stop() to release the previous sensor).
+      const hadActiveStream = Boolean(streamRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
       }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+      if (hadActiveStream) {
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      }
 
+      // Build ordered constraint list: exact facingMode -> matched deviceId (Android multi-lens) -> ideal -> any video
       const constraintAttempts = [
+        { video: { facingMode: { exact: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+        { video: { facingMode: { exact: facing } }, audio: false },
+      ];
+
+      // Add explicit deviceId candidate when browser exposes camera labels
+      try {
+        if (navigator.mediaDevices.enumerateDevices) {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          const matchRe = facing === 'environment' ? /back|rear|environment/i : /front|user|selfie/i;
+          const matching = videoInputs.filter((d) => matchRe.test(d.label || ''));
+          // Prefer main rear lens over macro/depth/ultra-wide when multiple rear cameras exist
+          const preferred =
+            matching.find((d) => !/ultra|wide|macro|depth|tele/i.test(d.label || '')) ||
+            matching[0];
+          if (preferred?.deviceId) {
+            constraintAttempts.push({
+              video: { deviceId: { exact: preferred.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+          } else if (facing === 'environment' && videoInputs.length >= 2) {
+            // Heuristic: on many mobile browsers without labels, index 0 is front and last/index 1 is rear
+            const guessRear = videoInputs[videoInputs.length - 1];
+            if (guessRear?.deviceId) {
+              constraintAttempts.push({
+                video: { deviceId: { exact: guessRear.deviceId } },
+                audio: false,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore enumerateDevices errors and rely on facingMode fallbacks
+      }
+
+      constraintAttempts.push(
         { video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
         { video: { facingMode: facing }, audio: false },
-        { video: true, audio: false },
-      ];
+        { video: true, audio: false }
+      );
 
       let stream = null;
       let lastErr = null;
@@ -229,6 +274,13 @@ export default function ScannerView({
 
       if (stream) {
         streamRef.current = stream;
+        const activeTrack = stream.getVideoTracks?.()[0];
+        const actualFacing = activeTrack?.getSettings?.()?.facingMode;
+        if (actualFacing === 'environment' || actualFacing === 'user') {
+          setCameraFacing(actualFacing);
+        } else {
+          setCameraFacing(facing);
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
